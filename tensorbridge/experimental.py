@@ -82,11 +82,18 @@ def fp8_nvfp4_group_quant_gemm(
     # The group-scale kernel (`impls/sm90_w4a8_pgroup.cuh`) for the weight shape and the scales' layout, compiled
     # and registered on the first request.
     scale_m_major = a_scale.stride(0) == 1 and a_scale.stride(1) == triton.cdiv(a.size(0), 4) * 4
-    kernel_id = runtime.register_device_kernel(
-        a.get_device(), codegen.generate_pgroup(shape_n, shape_k, config, scale_m_major, weight.bridge),
-        compiler.INCLUDE_DIR, shape_n, shape_k, config,
-        activation_scale_groups=codegen.pad_to_unit(shape_k) // 128, scale_m_major=scale_m_major, block_scales=True,
-    )
+    if runtime.is_sm120(a.get_device()):
+        kernel_id = runtime.get_sm120_kernel(
+            shape_n, shape_k, config, bridge=weight.bridge, device=a.get_device(),
+            mxfp8=False, scale_m_major=scale_m_major,
+        )
+    else:
+        kernel_id = runtime.register_device_kernel(
+            a.get_device(), codegen.generate_pgroup(shape_n, shape_k, config, scale_m_major, weight.bridge),
+            compiler.INCLUDE_DIR, shape_n, shape_k, config,
+            activation_scale_groups=codegen.pad_to_unit(shape_k) // 128, scale_m_major=scale_m_major,
+            block_scales=True,
+        )
     return torch.ops.tensorbridge.launch_kernel(
         kernel_id, a, a_scale, weight.weight, weight.scale, weight.global_scale, weight.locks, out, enable_pdl,
     )

@@ -216,6 +216,34 @@ def prepare_experts(
     )
 
 
+def interleave_gate_up_raw(
+    packed: torch.Tensor, scale: torch.Tensor, block: int = 64,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Interleave raw checkpoint `[E, 2*I, K/2]` gate-then-up NVFP4 weights and `[E, 2*I, K/16]` scales
+    into `(gate_block, up_block)` pairs BEFORE `prepare_experts`.
+
+    With `block=64`, each 128-channel tile holds `(gate_64, up_64)` so SM120's `BLOCK_N=128` 4-math-warp
+    kernel keeps both gate and up halves in each warp's registers for zero-exchange fused `SwiGLU + MXFP8`.
+    """
+    num_experts, two_i, half_k = packed.shape
+    if two_i % (2 * block) != 0:
+        raise ValueError(f"interleave_gate_up_raw requires N = 2*I to be a multiple of {2 * block}, got {two_i}")
+    num_groups = two_i // (2 * block)
+    packed_out = (
+        packed.reshape(num_experts, 2, num_groups, block, half_k)
+        .permute(0, 2, 1, 3, 4)
+        .reshape(num_experts, two_i, half_k)
+        .contiguous()
+    )
+    scale_out = (
+        scale.reshape(num_experts, 2, num_groups, block, scale.size(2))
+        .permute(0, 2, 1, 3, 4)
+        .reshape(num_experts, two_i, scale.size(2))
+        .contiguous()
+    )
+    return packed_out, scale_out
+
+
 def interleave_gate_up_experts(experts: NVFP4Experts) -> NVFP4Experts:
     """Offline pack `[E, 2*I, K]` gate-then-up `NVFP4Experts` into 128-channel interleaved `(gate_128, up_128)` pairs.
 

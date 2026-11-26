@@ -10,7 +10,10 @@ import struct
 from pathlib import Path
 
 from cuda.bindings import nvrtc
-from elftools.elf.elffile import ELFFile
+try:
+    from elftools.elf.elffile import ELFFile
+except ImportError:
+    ELFFile = None  # type: ignore[assignment]
 from filelock import FileLock
 
 from tensorbridge.jit.cuda_paths import filter_cuda_paths
@@ -88,12 +91,24 @@ def get_cache_dir() -> Path:
     return Path(os.environ.get("TENSORBRIDGE_CACHE_DIR", default))
 
 
-def get_flags(include_root: Path = INCLUDE_DIR) -> list[str]:
+def get_target_arch() -> str:
+    """Return the NVRTC target architecture string (`sm_120a` on SM120, `sm_90a` on Hopper)."""
+    import torch
+
+    if torch.cuda.is_available():
+        major, _ = torch.cuda.get_device_capability()
+        if major == 12:
+            return "sm_120a"
+    return "sm_90a"
+
+
+def get_flags(include_root: Path = INCLUDE_DIR, arch: str | None = None) -> list[str]:
     """NVRTC flags; `include_root` holds the `tensorbridge/` kernel headers (another worktree's
     for an out-of-tree A/B variant)."""
-    cuda = filter_cuda_paths(required_headers=["cuda_runtime.h"])
+    cuda = filter_cuda_paths(required_headers=["cuda_runtime.h", "crt/host_defines.h", "cuda/std/cstdint"])
+    target_arch = arch or get_target_arch()
     return [
-        "--gpu-architecture=sm_90a",
+        f"--gpu-architecture={target_arch}",
         "-std=c++17",
         "--use_fast_math",
         "--dopt=on",
@@ -102,7 +117,7 @@ def get_flags(include_root: Path = INCLUDE_DIR) -> list[str]:
         "--ptxas-options=--register-usage-level=10",
         "--ptxas-options=-v",  # register and spill statistics, in compile.log
         "--generate-line-info",  # source <-> PC mapping for ncu
-        "--diag-suppress=39,161,174,177,940",
+        "--diag-suppress=39,161,174,177,940,1105",
         "-default-device",
         f"-I{include_root}",
         f"-I{CUTLASS_INCLUDE_DIR}",
@@ -123,12 +138,48 @@ def cache_key(source: str, kernel_name: str, flags: list[str], include_root: Pat
     return hasher.hexdigest()[:16]
 
 
+def _read_uint32_symbol_elf64(raw: bytes, name: str) -> int:
+    """Minimal stdlib ELF64 `.symtab` uint32 reader (fallback when `pyelftools` is not installed)."""
+    if raw[:5] != b"\x7fELF\x02" or raw[5] != 1:
+        raise ValueError("Unsupported ELF header (expected little-endian ELF64)")
+    e_shoff = struct.unpack_from("<Q", raw, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", raw, 58)
+    sections = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sh_name, sh_type, _, _, sh_offset, sh_size, sh_link, _, _, sh_entsize = struct.unpack_from(
+            "<IIQQQQIIQQ", raw, off
+        )
+        sections.append((sh_name, sh_type, sh_offset, sh_size, sh_link, sh_entsize))
+
+    shstr_off, shstr_size = sections[e_shstrndx][2], sections[e_shstrndx][3]
+    shstrtab = raw[shstr_off : shstr_off + shstr_size]
+
+    def _cstr(buf: bytes, idx: int) -> str:
+        end = buf.find(b"\x00", idx)
+        return buf[idx : (end if end != -1 else len(buf))].decode("utf-8", errors="replace")
+
+    for sh_name, sh_type, sh_offset, sh_size, sh_link, sh_entsize in sections:
+        if sh_type == 2 or _cstr(shstrtab, sh_name) == ".symtab":  # SHT_SYMTAB
+            str_off, str_size = sections[sh_link][2], sections[sh_link][3]
+            strtab = raw[str_off : str_off + str_size]
+            entry_sz = sh_entsize or 24
+            for off in range(sh_offset, sh_offset + sh_size, entry_sz):
+                st_name, _, _, st_shndx, st_value, _ = struct.unpack_from("<IBBHQQ", raw, off)
+                if _cstr(strtab, st_name) == name:
+                    sec_off = sections[st_shndx][2]
+                    return struct.unpack_from("<I", raw, sec_off + st_value)[0]
+    raise KeyError(f"Symbol {name!r} not found in ELF .symtab")
+
+
 def read_uint32_symbol(cubin_path: Path, name: str) -> int:
-    with cubin_path.open("rb") as file:
-        elf = ELFFile(file)
-        symbol = elf.get_section_by_name(".symtab").get_symbol_by_name(name)[0]
-        data = elf.get_section(symbol["st_shndx"]).data()
-        return struct.unpack_from("<I", data, symbol["st_value"])[0]
+    if ELFFile is not None:
+        with cubin_path.open("rb") as file:
+            elf = ELFFile(file)
+            symbol = elf.get_section_by_name(".symtab").get_symbol_by_name(name)[0]
+            data = elf.get_section(symbol["st_shndx"]).data()
+            return struct.unpack_from("<I", data, symbol["st_value"])[0]
+    return _read_uint32_symbol_elf64(cubin_path.read_bytes(), name)
 
 
 def check_nvrtc(result: nvrtc.nvrtcResult, what: str) -> None:
@@ -180,8 +231,10 @@ def compile_program(source: str, kernel_name: str, flags: list[str], out_dir: Pa
     os.replace(meta_tmp, out_dir / "meta.json")
 
 
-def build(source: str, kernel_name: str, include_root: Path = INCLUDE_DIR) -> CompiledKernel:
-    flags = get_flags(include_root)
+def build(
+    source: str, kernel_name: str, include_root: Path = INCLUDE_DIR, *, arch: str | None = None,
+) -> CompiledKernel:
+    flags = get_flags(include_root, arch=arch)
     out_dir = get_cache_dir() / cache_key(source, kernel_name, flags, include_root)
     out_dir.mkdir(parents=True, exist_ok=True)
     with FileLock(out_dir / "lock"):

@@ -73,6 +73,11 @@ def _device_name(device: int) -> str:
     return str(torch.cuda.get_device_name(device))
 
 
+@functools.cache
+def is_sm120(device: int) -> bool:
+    return torch.cuda.get_device_capability(device)[0] == 12
+
+
 def select_config(
     m: int, n: int, k: int, num_experts: int = 0, layout: codegen.GroupedLayout = "dense", device: int | None = None,
     *, bridge: Bridge = "exact", top_k: int = 1, use_stream_k: bool | None = None, group_scales: bool = False,
@@ -193,6 +198,7 @@ def register_device_kernel(
     device: int, kernel: codegen.KernelSource, include_root: Path, n: int, k: int, config: GemmConfig,
     num_experts: int = 0, layout: codegen.GroupedLayout = "dense", activation_scale_groups: int = 1,
     scale_m_major: bool = False, block_scales: bool = False, fuse_swiglu_fp8: bool = False,
+    mxfp8: bool = False, is_sm120_kernel: bool = False,
 ) -> int:
     """Compile `kernel` against the headers under `include_root` and register it on `device` for the weight shape
     `(n, k)`; returns its id. `activation_scale_groups` and `scale_m_major` describe the activation scales the kernel
@@ -200,8 +206,9 @@ def register_device_kernel(
     from tensorbridge.jit import compiler
 
     load_launcher()
+    arch = "sm_120a" if is_sm120_kernel else "sm_90a"
     with torch.cuda.device(device):  # the driver API needs a current context
-        compiled = compiler.build(kernel.source, kernel.name, include_root)
+        compiled = compiler.build(kernel.source, kernel.name, include_root, arch=arch)
         if compiled.ptxas is not None and compiled.ptxas.spill_bytes:
             # The selector only proposes configs that compiled without spilling (the census); this one did not.
             warnings.warn(f"{config} spills {compiled.ptxas.spill_bytes} bytes for (N, K) = ({n}, {k})",
@@ -218,26 +225,52 @@ def register_device_kernel(
         return torch.ops.tensorbridge.register_kernel(
             compiled.cubin_path, compiled.lowered_name, n, k, config.to_list(),
             compiled.smem_bytes, num_experts, codegen.LAYOUT_IDS[layout], activation_scale_groups, scale_m_major,
-            block_scales, fuse_swiglu_fp8,
+            block_scales, fuse_swiglu_fp8, mxfp8, is_sm120_kernel,
         )
+
+
+def get_sm120_kernel(
+    n: int, k: int, config: GemmConfig, num_experts: int = 0, layout: codegen.GroupedLayout = "dense",
+    include_root: Path | None = None, bridge: codegen.Bridge = "exact", device: int | None = None,
+    *, mxfp8: bool = True, scale_m_major: bool = False, fuse_swiglu: bool = False, auto_stages: bool = False,
+) -> int:
+    """Compile and register an SM120 W4A8 kernel (`sm120_w4a8`) for MXFP8 or g128 FP8 activations."""
+    from tensorbridge.jit import compiler
+
+    device = torch.cuda.current_device() if device is None else device
+    kernel = codegen.generate_sm120(
+        n, k, config, scale_m_major, bridge, num_experts, layout,
+        mxfp8=mxfp8, fuse_swiglu=fuse_swiglu, auto_stages=auto_stages,
+    )
+    scale_groups = codegen.pad_to_unit(k) // (32 if mxfp8 else 128)
+    return register_device_kernel(
+        device, kernel, include_root or compiler.INCLUDE_DIR, n, k, config,
+        num_experts, layout, scale_groups, scale_m_major=scale_m_major, block_scales=True,
+        fuse_swiglu_fp8=fuse_swiglu, mxfp8=mxfp8, is_sm120_kernel=True,
+    )
 
 
 def get_grouped_kernel(
     n: int, k: int, num_experts: int, layout: codegen.GroupedLayout, config: GemmConfig,
     include_root: Path | None = None, bridge: codegen.Bridge = "exact", device: int | None = None,
     source: codegen.KernelSource | None = None, *, group_scales: bool = False,
-    fuse_swiglu_fp8: bool = False,
+    fuse_swiglu_fp8: bool = False, mxfp8: bool = False,
 ) -> int:
     """Compile a grouped specialization through the shared JIT and registration path."""
     if layout == "dense" or num_experts < 1:
         raise ValueError("a grouped kernel needs a grouped layout and at least one expert")
     if config.use_stream_k:
         raise ValueError("grouped GEMM does not support Stream-K")
-    if fuse_swiglu_fp8 and not group_scales:
-        raise ValueError("fuse_swiglu_fp8 is currently implemented for group_scales=True (pgroup) kernels")
+    if fuse_swiglu_fp8 and not (group_scales or mxfp8):
+        raise ValueError("fuse_swiglu_fp8 requires group_scales=True or mxfp8=True")
     from tensorbridge.jit import compiler
 
     device = torch.cuda.current_device() if device is None else device
+    if is_sm120(device) and (mxfp8 or group_scales):
+        return get_sm120_kernel(
+            n, k, config, num_experts, layout, include_root, bridge, device,
+            mxfp8=mxfp8, fuse_swiglu=fuse_swiglu_fp8,
+        )
     if group_scales:
         kernel = source or codegen.generate_pgroup(
             n, k, config, False, bridge, num_experts, layout, fuse_swiglu_fp8=fuse_swiglu_fp8,

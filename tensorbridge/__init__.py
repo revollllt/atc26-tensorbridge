@@ -12,6 +12,9 @@ from tensorbridge.gemm import (
     Routing,
     fp8_nvfp4_gemm,
     fp8_nvfp4_grouped_gemm,
+    mxfp8_nvfp4_gemm,
+    mxfp8_nvfp4_grouped_gemm,
+    mxfp8_nvfp4_grouped_gemm_swiglu,
 )
 from tensorbridge.jit.autotune import autotune, autotune_grouped
 from tensorbridge.jit.codegen import Bridge, GemmConfig
@@ -22,5 +25,5 @@ from tensorbridge.quant.nvfp4 import NVFP4Experts, NVFP4Weight
 __all__ = [
     "Bridge", "ContiguousRouting", "GemmConfig", "IndexedRouting", "MaskedRouting", "NVFP4Experts", "NVFP4Linear",
     "NVFP4Weight", "Routing", "autotune", "autotune_grouped", "fp8_nvfp4_gemm", "fp8_nvfp4_grouped_gemm",
-    "select_config",
+    "mxfp8_nvfp4_gemm", "mxfp8_nvfp4_grouped_gemm", "mxfp8_nvfp4_grouped_gemm_swiglu", "select_config",
 ]

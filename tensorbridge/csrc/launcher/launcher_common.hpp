@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "../heuristics/sm120.hpp"
 #include "../heuristics/sm90.hpp"
 #include "./driver.h"
 
@@ -68,7 +69,9 @@ inline std::string device_class_for(const std::string &device_name, int64_t num_
 
 struct DeviceInfo {
     int64_t l2_bytes, smem_bytes;
+    int32_t cc_major, cc_minor;
     const tensorbridge::sm90::DeviceClass *device_class;
+    bool is_sm120() const { return cc_major == 12; }
 };
 
 inline const DeviceInfo &get_device_info(int32_t dev) {
@@ -81,8 +84,11 @@ inline const DeviceInfo &get_device_info(int32_t dev) {
     cudaDeviceGetAttribute(&smem_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
     cudaDeviceProp properties;
     cudaGetDeviceProperties(&properties, dev);
-    return devices.emplace(dev, DeviceInfo{l2_bytes, smem_bytes,
-                                            &get_device_class(properties.name, properties.multiProcessorCount)})
+    const tensorbridge::sm90::DeviceClass *dc =
+        properties.major == 12 ? &tensorbridge::sm90::kDevices[0]
+                               : &get_device_class(properties.name, properties.multiProcessorCount);
+    return devices
+        .emplace(dev, DeviceInfo{l2_bytes, smem_bytes, properties.major, properties.minor, dc})
         .first->second;
 }
 

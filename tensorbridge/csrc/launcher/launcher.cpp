@@ -29,7 +29,7 @@ TORCH_LIBRARY(tensorbridge, m) {
     m.def("device_class_for(str device_name, int num_sms) -> str");
     m.def("register_kernel(str cubin_path, str func_name, int shape_n, int shape_k, int[] config, int smem_bytes, "
           "int num_experts=0, int layout=0, int activation_scale_groups=1, bool scale_m_major=False, "
-          "bool block_scales=False, bool fuse_swiglu_fp8=False) -> int");
+          "bool block_scales=False, bool fuse_swiglu_fp8=False, bool mxfp8=False, bool is_sm120=False) -> int");
     m.def("launch_kernel(int kernel_id, Tensor a, Tensor a_scale, Tensor b, Tensor sfb, Tensor global_scale, "
           "Tensor locks, Tensor? d, bool enable_pdl=False) -> Tensor");
     m.def("launch_grouped_kernel(int kernel_id, Tensor a, Tensor a_scale, Tensor b, Tensor sfb, Tensor global_scale, "

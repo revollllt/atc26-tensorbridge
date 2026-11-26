@@ -133,6 +133,45 @@ extern "C" __constant__ uint32_t SMEM_BYTES =
     return KernelSource(source, name)
 
 
+def generate_sm120(
+    n: int, k: int, config: GemmConfig, scale_m_major: bool = False, bridge: Bridge = "exact",
+    num_experts: int = 0, layout: GroupedLayout = "dense", *,
+    mxfp8: bool = True, fuse_swiglu: bool = False, auto_stages: bool = False,
+) -> KernelSource:
+    """SM120 (`sm_120a`) W4A8 kernel (`impls/sm120_w4a8.cuh`) using full-rate FP32-accum
+    `kind::mxf8f6f4.block_scale` MMA for both MXFP8 (`mxfp8=True`) and g128 FP8 (`mxfp8=False`).
+    Passing `auto_stages=True` or `config.num_stages == 0` delegates stage count computation directly
+    to `layout::sm120_auto_num_stages` inside the kernel."""
+    if config.block_k != 128 or config.stream_k_aligned or config.math_warpgroups not in (1, 2):
+        raise ValueError(f"SM120 kernel requires block_k=128, plain Stream-K, math_warpgroups in (1,2); got {config}")
+    math_warps = config.math_warpgroups * 4
+    max_ctas = 2 if math_warps == 8 else 4
+    if not (1 <= config.ctas_per_sm <= max_ctas):
+        raise ValueError(f"SM120 kernel requires 1 <= ctas_per_sm <= {max_ctas} for {math_warps} math warps; got {config}")
+    if fuse_swiglu:
+        if layout == "indexed" or config.use_stream_k or n % config.block_n != 0:
+            raise ValueError(f"Invalid SM120 fused SwiGLU config: n={n}, layout={layout}, config={config}")
+        if config.block_n == 128 and not (mxfp8 and math_warps == 4):
+            raise ValueError("SM120 BN=128 fused SwiGLU requires mxfp8=True and 4 math warps (math_warpgroups=1)")
+    stages_arg = 0 if auto_stages else config.num_stages
+    layout_name = f"tensorbridge::GroupedLayout::{LAYOUT_NAMES[layout]}"
+    name = (
+        f"tensorbridge::sm120_w4a8<{pad_to_unit(n)}, {pad_to_unit(k)}, {n}, {config.block_m}, {config.block_n}, "
+        f"{stages_arg}, {config.ctas_per_sm}, {math_warps}, {cpp(config.use_stream_k)}, "
+        f"{cpp(config.m_fast_tile_order)}, {cpp(scale_m_major)}, {cpp(bridge == 'exact')}, {cpp(mxfp8)}, "
+        f"{layout_name}, {num_experts}, {cpp(fuse_swiglu)}>"
+    )
+    source = f"""\
+#include <tensorbridge/impls/sm120_w4a8.cuh>
+
+// Read back by the JIT: the launch has to reserve this much shared memory.
+extern "C" __constant__ uint32_t SMEM_BYTES =
+    sizeof(tensorbridge::layout::Sm120Storage<{config.block_m}, {config.block_n}, {stages_arg},
+        {config.ctas_per_sm}, {layout_name}, {num_experts}>);
+"""
+    return KernelSource(source, name)
+
+
 def generate_megamoe(
     n_gu: int, k_gu: int, n_dn: int, k_dn: int, num_experts: int,
     block_m: int, num_stages: int, ctas_per_sm: int, math_warpgroups: int = 2, bridge: Bridge = "exact",
