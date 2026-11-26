@@ -138,7 +138,7 @@ def _make_runner_core_class():
                     group_scales=True, enable_pdl=True,
                 )
 
-            rsf = runner_config.routed_scaling_factor
+            rsf = runner_config.routed_scaling_factor if quant_info.apply_routed_scaling_factor else None
             out = moe_routing.unpermute_weighted_reduce(
                 down_out, topk_weights, scatter_idx,
                 routed_scaling_factor=1.0 if rsf is None else float(rsf),

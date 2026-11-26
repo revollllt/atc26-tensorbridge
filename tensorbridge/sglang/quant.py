@@ -34,6 +34,7 @@ class TensorBridgeMoeQuantInfo:
     intermediate_size: int
     input_quant: SglangInputQuant = "mxfp8"
     interleaved_block: int = 64  # 64 for MXFP8 BN=128 fused SwiGLU; 128 for g128 BN=256 fused SwiGLU
+    apply_routed_scaling_factor: bool = True
     expert_map: torch.Tensor | None = None  # optional [global_E] -> local_e or -1
 
 
@@ -96,21 +97,36 @@ def prepare_sglang_nvfp4_moe_layer(
     qmode = input_quant or get_sglang_input_quant()
     inter_block = 64 if qmode == "mxfp8" else 128
     is_gated = bool(getattr(getattr(layer, "moe_runner_config", None), "is_gated", True))
+    apply_rsf = not bool(getattr(layer, "should_fuse_routed_scaling_factor_in_topk", False))
+    num_local, local_offset, global_e, expert_map = _extract_ep_metadata(layer)
+    device = layer.w13_weight.device
+    empty = torch.empty(0, dtype=torch.uint8, device=device)
 
     w13_packed = layer.w13_weight.data.view(torch.uint8).contiguous()
     w13_scale = layer.w13_weight_scale.data.view(torch.float8_e4m3fn).contiguous()
     w13_scale, w13_gs = _harmonize_w13_global_scales(w13_scale, layer.w13_weight_scale_2.data, is_gated)
-
     if is_gated:
         w13_packed, w13_scale = nvfp4.interleave_gate_up_raw(w13_packed, w13_scale, block=inter_block)
+    if free_original:
+        # Release raw w13 storage before allocating packed w2 to minimize peak HBM & fragmentation.
+        for attr in ("w13_weight", "w13_weight_scale"):
+            p = getattr(layer, attr, None)
+            if p is not None:
+                p.data = empty
     w13_ex = _to_block_scale_experts(w13_packed, w13_scale, w13_gs, clamp_scale=True)
+    del w13_packed, w13_scale, w13_gs
 
     w2_packed = layer.w2_weight.data.view(torch.uint8).contiguous()
     w2_scale = layer.w2_weight_scale.data.view(torch.float8_e4m3fn).contiguous()
     w2_gs = layer.w2_weight_scale_2.data.reshape(w2_packed.size(0)).float().contiguous()
     w2_ex = _to_block_scale_experts(w2_packed, w2_scale, w2_gs, clamp_scale=True)
+    del w2_packed, w2_scale, w2_gs
+    if free_original:
+        for attr in ("w2_weight", "w2_weight_scale"):
+            p = getattr(layer, attr, None)
+            if p is not None:
+                p.data = empty
 
-    num_local, local_offset, global_e, expert_map = _extract_ep_metadata(layer)
     hidden = w2_ex.shape[1]
     inter = w2_ex.shape[2]
 
@@ -124,17 +140,12 @@ def prepare_sglang_nvfp4_moe_layer(
         intermediate_size=inter,
         input_quant=qmode,
         interleaved_block=inter_block,
+        apply_routed_scaling_factor=apply_rsf,
         expert_map=expert_map,
     )
     layer._tb_quant_info = info
-
     if free_original:
-        # Release original raw parameter storage so we keep only ONE HBM weight copy.
-        empty = torch.empty(0, dtype=torch.uint8, device=w13_ex.weight.device)
-        for attr in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
-            p = getattr(layer, attr, None)
-            if p is not None:
-                p.data = empty
+        torch.cuda.empty_cache()
     return info
 
 
@@ -174,6 +185,7 @@ def prepare_sglang_fp8_block_moe_layer(
     w2_ex = _to_block_scale_experts(torch.stack(p2_l), torch.stack(s2_l), torch.cat(g2_l), clamp_scale=True)
 
     num_local, local_offset, global_e, expert_map = _extract_ep_metadata(layer)
+    apply_rsf = not bool(getattr(layer, "should_fuse_routed_scaling_factor_in_topk", False))
     info = TensorBridgeMoeQuantInfo(
         w13=w13_ex,
         w2=w2_ex,
@@ -184,6 +196,7 @@ def prepare_sglang_fp8_block_moe_layer(
         intermediate_size=w2_ex.shape[2],
         input_quant=qmode,
         interleaved_block=inter_block,
+        apply_routed_scaling_factor=apply_rsf,
         expert_map=expert_map,
     )
     layer._tb_quant_info = info
