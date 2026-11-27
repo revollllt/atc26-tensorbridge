@@ -22,12 +22,23 @@ step 3 the register loads (`fpma::load_weights_pair` in the same header).
 """
 
 import dataclasses
+from typing import Literal
 
 import torch
 import triton
 import triton.language as tl
 
 from tensorbridge.jit.codegen import Bridge, pad_to_unit
+
+_SHARED_LOCKS: dict[torch.device, torch.Tensor] = {}
+
+
+def _shared_locks(device: torch.device) -> torch.Tensor:
+    locks = _SHARED_LOCKS.get(device)
+    if locks is None:
+        locks = torch.zeros(1024, dtype=torch.int32, device=device)
+        _SHARED_LOCKS[device] = locks
+    return locks
 from tensorbridge.quant.modelopt import (
     E2M1_MAX,
     E2M1_MIDPOINTS,
@@ -117,8 +128,27 @@ def prepare(
     if n <= 0 or k <= 0 or n % 8 or k % GROUP_SIZE:
         raise ValueError(f"N must be a positive multiple of 8 and K of {GROUP_SIZE}, got N = {n}, K = {k}")
 
-    # Zero scale bytes are below the bridge's range, so the padding's groups are zeroed with the others below.
     padded_n, padded_k = pad_to_unit(n), pad_to_unit(k)
+    if packed.is_cuda:
+        ex = _prepare_experts_cuda(
+            packed.unsqueeze(0),
+            scale.unsqueeze(0),
+            global_scale=None if global_scale is None else global_scale.reshape(1),
+            clamp_scale=clamp_scale,
+            bridge=bridge,
+            scale_layout="kn",
+            pad_to_128=True,
+        )
+        return NVFP4Weight(
+            weight=ex.weight[0],
+            scale=ex.scale[0],
+            global_scale=ex.global_scale.view(1),
+            locks=ex.locks,
+            shape=(n, k),
+            bridge=bridge,
+        )
+
+    # CPU fallback (reference path).
     packed = torch.nn.functional.pad(packed, (0, (padded_k - k) // 2, 0, padded_n - n))
     raw_scale = torch.nn.functional.pad(scale.view(torch.uint8), (0, (padded_k - k) // GROUP_SIZE, 0, padded_n - n))
     raw_scale = raw_scale.to(torch.int16)
@@ -145,7 +175,7 @@ def prepare(
         weight=group_magnitudes(to_thread_order(recode_snc(packed)).view(torch.int32)),
         scale=prefolded.t().contiguous(),
         global_scale=global_scale.float().view(1) * E2M1_MAX,
-        locks=torch.zeros(1024, dtype=torch.int32, device=packed.device),
+        locks=_shared_locks(packed.device),
         shape=(n, k),
         bridge=bridge,
     )
@@ -179,6 +209,11 @@ def prepare_experts(
     global_scale: torch.Tensor | None = None,
     clamp_scale: bool = False,
     bridge: Bridge = "exact",
+    *,
+    scale_layout: Literal["kn", "block_scale"] = "kn",
+    interleave_block: int = 0,
+    scale_ratio_gate: torch.Tensor | None = None,
+    scale_ratio_up: torch.Tensor | None = None,
 ) -> NVFP4Experts:
     """Checkpoint format of `E` experts -> the grouped kernel's layout: `packed` uint8
     `[E, N, K / 2]`, `scale` E4M3 `[E, N, K / 16]` and `global_scale` `[E]` (default: ones), as `prepare`
@@ -186,13 +221,20 @@ def prepare_experts(
     multiples of 128: the grouped kernels write their output rows without the padding's column bound
     (`impls/sm90_w4a8_ptoken.cuh`).
 
-    The transform of `prepare` works per 128 x 128 tile and per element, so it runs once on the
-    `[E * N, K / 2]` view; only the scale transpose is per expert.
+    On CUDA, executes in two zero-temporary-memory fused Triton passes (weights + scales), optionally fusing
+    gate/up interleaving (`interleave_block`), unequal gate/up scale harmonization (`scale_ratio_gate`,
+    `scale_ratio_up`), and SM120 block-scale `[E, K/128, N, 8]` layout (`scale_layout="block_scale"`).
     """
     num_experts, n, half_k = packed.shape
     k = half_k * 2
     if n % 128 or k % 128:
         raise ValueError(f"N and K must be multiples of 128, got N = {n}, K = {k}")
+    if interleave_block and n % (2 * interleave_block) != 0:
+        raise ValueError(
+            f"interleave_block={interleave_block} requires N to be a multiple of {2 * interleave_block}, got {n}"
+        )
+    if (scale_ratio_gate is None) != (scale_ratio_up is None):
+        raise ValueError("scale_ratio_gate and scale_ratio_up must both be set or both None")
     if not clamp_scale:
         raw_scale = scale.view(torch.uint8)
         too_large = raw_scale > RAW_SCALE_MAX
@@ -202,13 +244,41 @@ def prepare_experts(
             raise ValueError(
                 f"expert {expert}: E4M3 weight scale byte {byte:#x} exceeds {RAW_SCALE_MAX:#x}; see `clamp_scale`"
             )
+
+    if packed.is_cuda:
+        return _prepare_experts_cuda(
+            packed,
+            scale,
+            global_scale=global_scale,
+            clamp_scale=clamp_scale,
+            bridge=bridge,
+            scale_layout=scale_layout,
+            interleave_block=interleave_block,
+            scale_ratio_gate=scale_ratio_gate,
+            scale_ratio_up=scale_ratio_up,
+            pad_to_128=False,
+        )
+
+    # CPU fallback (reference path).
+    if scale_ratio_gate is not None and scale_ratio_up is not None:
+        inter = n // 2
+        sf = scale.float()
+        scale = torch.empty_like(scale)
+        scale[:, :inter, :] = (sf[:, :inter, :] * scale_ratio_gate.view(num_experts, 1, 1)).to(torch.float8_e4m3fn)
+        scale[:, inter:, :] = (sf[:, inter:, :] * scale_ratio_up.view(num_experts, 1, 1)).to(torch.float8_e4m3fn)
+    if interleave_block:
+        packed, scale = interleave_gate_up_raw(packed, scale, block=interleave_block)
     stacked = prepare(
         packed.reshape(num_experts * n, half_k), scale.reshape(num_experts * n, k // GROUP_SIZE),
         clamp_scale=clamp_scale, bridge=bridge,
     )
+    out_scale = stacked.scale.view(k // GROUP_SIZE, num_experts, n).permute(1, 0, 2).contiguous()
+    if scale_layout == "block_scale":
+        groups = k // GROUP_SIZE
+        out_scale = out_scale.view(num_experts, groups // 8, 8, n).permute(0, 1, 3, 2).contiguous()
     return NVFP4Experts(
         weight=stacked.weight.view(num_experts, n, k // 8),
-        scale=stacked.scale.view(k // GROUP_SIZE, num_experts, n).permute(1, 0, 2).contiguous(),
+        scale=out_scale,
         global_scale=(torch.ones(num_experts, device=packed.device) if global_scale is None
                       else global_scale.float().view(num_experts)) * E2M1_MAX,
         locks=stacked.locks,
@@ -388,9 +458,363 @@ def group_magnitudes(words: torch.Tensor) -> torch.Tensor:
     `8i + 7` (`hi_i`) stay where they are. One fused pass on the GPU: as separate tensor
     operations it would cost most of `prepare`.
     """
-    assert words.is_cuda and words.dtype == torch.int32
+    assert words.dtype == torch.int32
     words = words.contiguous()
+    if not words.is_cuda:
+        u = words.to(torch.int64) & 0xFFFFFFFF
+        def _compact(m: torch.Tensor) -> torch.Tensor:
+            return (m & 0x7) | ((m >> 4) & 0x70) | ((m >> 8) & 0x700) | ((m >> 12) & 0x7000)
+        low = _compact(u & 0x07070707)
+        high = _compact((u >> 4) & 0x07070707)
+        grouped_u = (u & 0x88888888) | low | (high << 16)
+        return grouped_u.to(torch.uint32).view(torch.int32)
     grouped = torch.empty_like(words)
     block = 1024
     group_magnitudes_kernel[(triton.cdiv(words.numel(), block),)](words, grouped, words.numel(), block)
     return grouped
+
+
+@triton.jit
+def _recode_snc_nibble(nib):
+    mag = nib & 0x7
+    swapped = tl.where(mag == 1, nib & 0x8, nib)
+    return tl.where(mag == 0, 1, swapped)
+
+
+@triton.jit
+def _prepare_nvfp4_weights_kernel(
+    packed_ptr,
+    scale_u8_ptr,
+    scale_fp8_ptr,
+    ratio_gate_ptr,
+    ratio_up_ptr,
+    out_ptr,
+    packed_stride_e,
+    packed_stride_n,
+    packed_stride_k,
+    scale_stride_e,
+    scale_stride_n,
+    scale_stride_g,
+    out_stride_e,
+    out_stride_n,
+    n_in,
+    k_in,
+    n_tiles,
+    k_tiles,
+    INTERLEAVE_BLOCK: tl.constexpr,
+    APPLY_HARMONIZE: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    tile_id = tl.program_id(0)
+    kt = tile_id % k_tiles
+    rem = tile_id // k_tiles
+    nt = rem % n_tiles
+    e = rem // n_tiles
+
+    if APPLY_HARMONIZE:
+        rg = tl.load(ratio_gate_ptr + e)
+        ru = tl.load(ratio_up_ptr + e)
+    else:
+        rg = 1.0
+        ru = 1.0
+
+    half_n = n_in // 2
+    e64 = e.to(tl.int64)
+    packed_e_off = e64 * packed_stride_e
+    scale_e_off = e64 * scale_stride_e
+    out_e_off = e64 * out_stride_e
+
+    for w_base in tl.static_range(0, 2048, BLOCK_W):
+        w_phys = w_base + tl.arange(0, BLOCK_W)
+        pair = w_phys >> 10
+        t = (w_phys >> 2) & 255
+        call_in_pair = (w_phys >> 1) & 1
+        r_idx = w_phys & 1
+        warp = t >> 5
+        lane = t & 31
+
+        row_in_tile = (lane >> 2) + (warp & 3) * 16 + (warp >> 2) * 64 + r_idx * 8
+        n_out = nt * 128 + row_in_tile
+        row_valid = n_out < n_in
+
+        if INTERLEAVE_BLOCK > 0:
+            group = n_out // (2 * INTERLEAVE_BLOCK)
+            half_idx = (n_out // INTERLEAVE_BLOCK) & 1
+            in_blk = n_out % INTERLEAVE_BLOCK
+            n_src = half_idx * half_n + group * INTERLEAVE_BLOCK + in_blk
+        else:
+            half_idx = (n_out >= half_n).to(tl.int32)
+            n_src = n_out
+
+        call = pair * 2 + call_in_pair
+        col_in_tile = (lane & 3) * 4 + call * 32
+        k_lo = kt * 128 + col_in_tile
+        k_hi = k_lo + 16
+        g_lo = k_lo >> 4
+        g_hi = g_lo + 1
+
+        lo_valid = row_valid & (k_lo < k_in)
+        hi_valid = row_valid & (k_hi < k_in)
+
+        n_src64 = n_src.to(tl.int64)
+        s_row_off = scale_e_off + n_src64 * scale_stride_n
+        if APPLY_HARMONIZE:
+            ratio = tl.where(half_idx == 0, rg, ru)
+            sf_lo = tl.load(scale_fp8_ptr + s_row_off + g_lo.to(tl.int64) * scale_stride_g, mask=lo_valid)
+            sf_hi = tl.load(scale_fp8_ptr + s_row_off + g_hi.to(tl.int64) * scale_stride_g, mask=hi_valid)
+            s_lo = (
+                tl.where(lo_valid, sf_lo.to(tl.float32) * ratio, 0.0)
+                .to(tl.float8e4nv)
+                .to(tl.uint8, bitcast=True)
+                .to(tl.int32)
+            )
+            s_hi = (
+                tl.where(hi_valid, sf_hi.to(tl.float32) * ratio, 0.0)
+                .to(tl.float8e4nv)
+                .to(tl.uint8, bitcast=True)
+                .to(tl.int32)
+            )
+        else:
+            s_lo = tl.load(scale_u8_ptr + s_row_off + g_lo.to(tl.int64) * scale_stride_g, mask=lo_valid, other=0).to(
+                tl.int32
+            )
+            s_hi = tl.load(scale_u8_ptr + s_row_off + g_hi.to(tl.int64) * scale_stride_g, mask=hi_valid, other=0).to(
+                tl.int32
+            )
+
+        keep_lo = lo_valid & (s_lo >= 28)
+        keep_hi = hi_valid & (s_hi >= 28)
+
+        p_row_off = packed_e_off + n_src64 * packed_stride_n
+        byte_lo = (k_lo >> 1).to(tl.int64)
+        byte_hi = (k_hi >> 1).to(tl.int64)
+        b_lo0 = tl.load(packed_ptr + p_row_off + byte_lo * packed_stride_k, mask=keep_lo, other=0).to(tl.uint32)
+        b_lo1 = tl.load(packed_ptr + p_row_off + (byte_lo + 1) * packed_stride_k, mask=keep_lo, other=0).to(tl.uint32)
+        b_hi0 = tl.load(packed_ptr + p_row_off + byte_hi * packed_stride_k, mask=keep_hi, other=0).to(tl.uint32)
+        b_hi1 = tl.load(packed_ptr + p_row_off + (byte_hi + 1) * packed_stride_k, mask=keep_hi, other=0).to(tl.uint32)
+
+        r_lo0 = _recode_snc_nibble(b_lo0 & 0xF)
+        r_lo1 = _recode_snc_nibble((b_lo0 >> 4) & 0xF)
+        r_lo2 = _recode_snc_nibble(b_lo1 & 0xF)
+        r_lo3 = _recode_snc_nibble((b_lo1 >> 4) & 0xF)
+
+        r_hi0 = _recode_snc_nibble(b_hi0 & 0xF)
+        r_hi1 = _recode_snc_nibble((b_hi0 >> 4) & 0xF)
+        r_hi2 = _recode_snc_nibble(b_hi1 & 0xF)
+        r_hi3 = _recode_snc_nibble((b_hi1 >> 4) & 0xF)
+
+        byte0 = r_lo0 | (r_hi0 << 4)
+        byte1 = r_lo1 | (r_hi1 << 4)
+        byte2 = r_lo2 | (r_hi2 << 4)
+        byte3 = r_lo3 | (r_hi3 << 4)
+        word = byte0 | (byte1 << 8) | (byte2 << 16) | (byte3 << 24)
+
+        low = compact_magnitudes(word & 0x07070707)
+        high = compact_magnitudes((word >> 4) & 0x07070707)
+        grouped = (word & 0x88888888) | low | (high << 16)
+
+        w_log = w_phys ^ (((w_phys >> 5) & 0x3) << 2)
+        out_row = (nt * 128 + (w_log >> 4)).to(tl.int64)
+        out_col = (kt * 16 + (w_log & 15)).to(tl.int64)
+        tl.store(out_ptr + out_e_off + out_row * out_stride_n + out_col, grouped.to(tl.int32, bitcast=True))
+
+
+@triton.jit
+def _prepare_nvfp4_scales_kernel(
+    scale_u8_ptr,
+    scale_fp8_ptr,
+    ratio_gate_ptr,
+    ratio_up_ptr,
+    out_u8_ptr,
+    scale_stride_e,
+    scale_stride_n,
+    scale_stride_g,
+    n_in,
+    g_in,
+    n_pad,
+    g_pad,
+    k_blocks,
+    INTERLEAVE_BLOCK: tl.constexpr,
+    APPLY_HARMONIZE: tl.constexpr,
+    CLAMP_SCALE: tl.constexpr,
+    EXACT_BRIDGE: tl.constexpr,
+    LAYOUT_BLOCK_SCALE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    e = tl.program_id(0)
+    nb = tl.program_id(1)
+    kb = tl.program_id(2)
+
+    n_out = nb * BLOCK_N + tl.arange(0, BLOCK_N)
+    g_in_kb = tl.arange(0, 8)
+    g_global = kb * 8 + g_in_kb
+    n_mask = n_out < n_pad
+
+    half_n = n_in // 2
+    if INTERLEAVE_BLOCK > 0:
+        group = n_out // (2 * INTERLEAVE_BLOCK)
+        half_idx = (n_out // INTERLEAVE_BLOCK) & 1
+        in_blk = n_out % INTERLEAVE_BLOCK
+        n_src = half_idx * half_n + group * INTERLEAVE_BLOCK + in_blk
+    else:
+        half_idx = (n_out >= half_n).to(tl.int32)
+        n_src = n_out
+
+    valid = (n_out[:, None] < n_in) & (g_global[None, :] < g_in)
+    e64 = e.to(tl.int64)
+    src_off = (
+        e64 * scale_stride_e
+        + n_src[:, None].to(tl.int64) * scale_stride_n
+        + g_global[None, :].to(tl.int64) * scale_stride_g
+    )
+
+    if APPLY_HARMONIZE:
+        rg = tl.load(ratio_gate_ptr + e)
+        ru = tl.load(ratio_up_ptr + e)
+        ratio = tl.where(half_idx == 0, rg, ru)[:, None]
+        sf = tl.load(scale_fp8_ptr + src_off, mask=valid)
+        raw = (
+            tl.where(valid, sf.to(tl.float32) * ratio, 0.0)
+            .to(tl.float8e4nv)
+            .to(tl.uint8, bitcast=True)
+            .to(tl.int32)
+        )
+    else:
+        raw = tl.load(scale_u8_ptr + src_off, mask=valid, other=0).to(tl.int32)
+
+    raw = tl.where(raw < 28, 0, raw)
+    if CLAMP_SCALE:
+        raw = tl.minimum(raw, 126)
+
+    if EXACT_BRIDGE:
+        mantissa = raw & 7
+        flag = tl.where(((mantissa <= 2) | (mantissa >= 6)) & (raw >= 28), 1, 0)
+        pf = tl.minimum(tl.maximum(raw - 28 - flag, 0), 127)
+        out_u8 = (2 * pf + flag).to(tl.uint8)
+    else:
+        out_u8 = tl.minimum(tl.maximum(raw - 28, 0), 255).to(tl.uint8)
+
+    if LAYOUT_BLOCK_SCALE:
+        dst_off = (
+            e64 * (k_blocks * n_pad * 8)
+            + kb.to(tl.int64) * (n_pad * 8)
+            + n_out[:, None].to(tl.int64) * 8
+            + g_in_kb[None, :].to(tl.int64)
+        )
+    else:
+        dst_off = (
+            e64 * (g_pad * n_pad)
+            + g_global[None, :].to(tl.int64) * n_pad
+            + n_out[:, None].to(tl.int64)
+        )
+    tl.store(out_u8_ptr + dst_off, out_u8, mask=n_mask[:, None])
+
+
+def _prepare_experts_cuda(
+    packed: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    global_scale: torch.Tensor | None = None,
+    clamp_scale: bool = False,
+    bridge: Bridge = "exact",
+    scale_layout: Literal["kn", "block_scale"] = "kn",
+    interleave_block: int = 0,
+    scale_ratio_gate: torch.Tensor | None = None,
+    scale_ratio_up: torch.Tensor | None = None,
+    pad_to_128: bool = False,
+) -> NVFP4Experts:
+    """Zero-temporary-memory CUDA implementation of NVFP4 weight + scale preparation."""
+    num_experts, n_in, half_k_in = packed.shape
+    k_in = half_k_in * 2
+    g_in = k_in // GROUP_SIZE
+    n_pad = pad_to_unit(n_in) if pad_to_128 else n_in
+    k_pad = pad_to_unit(k_in) if pad_to_128 else k_in
+    g_pad = k_pad // GROUP_SIZE
+    k_blocks = k_pad // 128
+    n_tiles = n_pad // 128
+    device = packed.device
+
+    scale_u8 = scale.view(torch.uint8)
+    if not clamp_scale and (scale_u8 > RAW_SCALE_MAX).any():
+        raise ValueError(
+            f"E4M3 weight scales must not exceed {RAW_SCALE_MAX:#x}; see `clamp_scale`"
+        )
+
+    apply_harmonize = scale_ratio_gate is not None
+    if apply_harmonize:
+        assert scale_ratio_up is not None
+        rg = scale_ratio_gate.to(device=device, dtype=torch.float32).contiguous()
+        ru = scale_ratio_up.to(device=device, dtype=torch.float32).contiguous()
+    else:
+        rg = scale_u8  # unused placeholder pointer
+        ru = scale_u8
+
+    scale_fp8 = scale.view(torch.float8_e4m3fn)
+    weight_out = torch.empty((num_experts, n_pad, k_pad // 8), dtype=torch.int32, device=device)
+    _prepare_nvfp4_weights_kernel[(num_experts * n_tiles * k_blocks,)](
+        packed,
+        scale_u8,
+        scale_fp8,
+        rg,
+        ru,
+        weight_out,
+        packed.stride(0),
+        packed.stride(1),
+        packed.stride(2),
+        scale_u8.stride(0),
+        scale_u8.stride(1),
+        scale_u8.stride(2),
+        weight_out.stride(0),
+        weight_out.stride(1),
+        n_in,
+        k_in,
+        n_tiles,
+        k_blocks,
+        INTERLEAVE_BLOCK=interleave_block,
+        APPLY_HARMONIZE=apply_harmonize,
+        BLOCK_W=512,
+        num_warps=4,
+    )
+
+    if scale_layout == "block_scale":
+        scale_out_u8 = torch.empty((num_experts, k_blocks, n_pad, 8), dtype=torch.uint8, device=device)
+    else:
+        scale_out_u8 = torch.empty((num_experts, g_pad, n_pad), dtype=torch.uint8, device=device)
+
+    block_n = 64
+    _prepare_nvfp4_scales_kernel[(num_experts, triton.cdiv(n_pad, block_n), k_blocks)](
+        scale_u8,
+        scale_fp8,
+        rg,
+        ru,
+        scale_out_u8,
+        scale_u8.stride(0),
+        scale_u8.stride(1),
+        scale_u8.stride(2),
+        n_in,
+        g_in,
+        n_pad,
+        g_pad,
+        k_blocks,
+        INTERLEAVE_BLOCK=interleave_block,
+        APPLY_HARMONIZE=apply_harmonize,
+        CLAMP_SCALE=clamp_scale,
+        EXACT_BRIDGE=(bridge == "exact"),
+        LAYOUT_BLOCK_SCALE=(scale_layout == "block_scale"),
+        BLOCK_N=block_n,
+        num_warps=4,
+    )
+
+    gs_out = (
+        torch.ones(num_experts, dtype=torch.float32, device=device)
+        if global_scale is None
+        else global_scale.float().reshape(num_experts).contiguous()
+    ) * E2M1_MAX
+
+    return NVFP4Experts(
+        weight=weight_out,
+        scale=scale_out_u8.view(torch.float8_e4m3fn),
+        global_scale=gs_out,
+        locks=_shared_locks(device),
+        bridge=bridge,
+    )
