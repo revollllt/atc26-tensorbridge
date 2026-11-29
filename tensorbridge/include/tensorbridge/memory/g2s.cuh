@@ -13,9 +13,11 @@
 namespace tensorbridge::g2s {
 
 constexpr auto kCacheHint = static_cast<uint64_t>(cute::TMA::CacheHintSm90::EVICT_NORMAL);
+constexpr auto kCacheHintEvictFirst = static_cast<uint64_t>(cute::TMA::CacheHintSm90::EVICT_FIRST);
+constexpr auto kCacheHintEvictLast = static_cast<uint64_t>(cute::TMA::CacheHintSm90::EVICT_LAST);
 
 // Weights and weight scales of one K block, one TMA per 128-deep K block
-template <uint32_t SHAPE_N, uint32_t SHAPE_K, class Ring>
+template <uint32_t SHAPE_N, uint32_t SHAPE_K, class Ring, uint64_t kWeightCacheHint = kCacheHint>
 CUTLASS_DEVICE void load_weights(const GemmParams &params, Ring &smem, uint32_t stage, uint32_t k_block_idx,
                             uint32_t n_block_idx, uint32_t expert_id) {
     auto *barrier = reinterpret_cast<uint64_t *>(&smem.full_barriers[stage]);
@@ -24,17 +26,17 @@ CUTLASS_DEVICE void load_weights(const GemmParams &params, Ring &smem, uint32_t 
         for (uint32_t t = 0; t < Ring::kTilesN; t++) {
             const uint32_t n_idx = n_block_idx * Ring::kBlockN + t * 128;
             // Weights: K in int32 words, N in rows
-            cute::SM90_TMA_LOAD_2D::copy(&params.tensor_map_b, barrier, kCacheHint,
+            cute::SM90_TMA_LOAD_2D::copy(&params.tensor_map_b, barrier, kWeightCacheHint,
                                          smem.b[stage] + t * Ring::kTileBytesB + i * 128 * 64, k_idx * 16,
                                          expert_id * SHAPE_N + n_idx);
             if constexpr (Ring::kBlockScales) {
                 // Scales: N in 8-byte rows of a K block's scale groups, K in blocks
-                cute::SM90_TMA_LOAD_2D::copy(&params.tensor_map_sfb, barrier, kCacheHint,
+                cute::SM90_TMA_LOAD_2D::copy(&params.tensor_map_sfb, barrier, kWeightCacheHint,
                                              smem.sfb[stage] + t * Ring::kTileBytesSFB + i * 8 * 128, n_idx,
                                              expert_id * (SHAPE_K / 128) + k_idx);
             } else {
                 // Scales: N in bytes, K in scale groups
-                cute::SM90_TMA_LOAD_2D::copy(&params.tensor_map_sfb, barrier, kCacheHint,
+                cute::SM90_TMA_LOAD_2D::copy(&params.tensor_map_sfb, barrier, kWeightCacheHint,
                                              smem.sfb[stage] + t * Ring::kTileBytesSFB + i * 8 * 128, n_idx,
                                              expert_id * (SHAPE_K / 16) + k_idx * 8);
             }
@@ -43,12 +45,12 @@ CUTLASS_DEVICE void load_weights(const GemmParams &params, Ring &smem, uint32_t 
 }
 
 // Activations of one K block
-template <class Ring>
+template <class Ring, uint64_t kActCacheHint = kCacheHint>
 CUTLASS_DEVICE void load_activations(const GemmParams &params, Ring &smem, uint32_t stage, uint32_t k_block_idx,
                                 uint32_t m_idx) {
     auto *barrier = reinterpret_cast<uint64_t *>(&smem.full_barriers[stage]);
     for (uint32_t i = 0; i < Ring::kKBlocks; i++) {
-        cute::SM90_TMA_LOAD_2D::copy(&params.tensor_map_a, barrier, kCacheHint, smem.a[stage] + i * Ring::kKBlockBytesA,
+        cute::SM90_TMA_LOAD_2D::copy(&params.tensor_map_a, barrier, kActCacheHint, smem.a[stage] + i * Ring::kKBlockBytesA,
                                      (k_block_idx * Ring::kKBlocks + i) * 128, m_idx);
     }
 }

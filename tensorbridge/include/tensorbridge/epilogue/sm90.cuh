@@ -51,19 +51,43 @@ CUTLASS_DEVICE void store_rows(const int4 *tile, nv_bfloat16 *output, const int3
     static_assert(kRows % 8 == 0 && kNumMathThreads % kVectorsPerRow == 0, "A thread's column and swizzle phase are fixed");
     const uint32_t column = threadIdx.x % kVectorsPerRow;
     const uint32_t swizzle_base = cute::cast_smem_ptr_to_uint(tile) / 128;
-    for (uint32_t row = threadIdx.x / kVectorsPerRow; row < kRows; row += kNumMathThreads / kVectorsPerRow) {
-        const uint32_t tile_row = chunk * kRows + row;
-        uint32_t output_row;
-        if (output_rows != nullptr) {
-            output_row = output_rows[tile_row];
-            if (output_row >= num_rows) continue;
-        } else {
-            if (tile_row >= num_rows) continue;
-            output_row = m_idx + tile_row;
+    // When threads exceed `kRows * kVectorsPerRow` (e.g., Decode `BLOCK_M=8` with 128+ math threads),
+    // spread threads across `(row, box)` so every math warp issues coalesced 128B-aligned `STG.128` stores.
+    if constexpr (kNumMathThreads > kRows * kVectorsPerRow) {
+        for (uint32_t rb = threadIdx.x / kVectorsPerRow; rb < kRows * kNumBoxes;
+             rb += kNumMathThreads / kVectorsPerRow) {
+            const uint32_t row = rb / kNumBoxes;
+            const uint32_t box = rb % kNumBoxes;
+            const uint32_t tile_row = chunk * kRows + row;
+            uint32_t output_row;
+            if (output_rows != nullptr) {
+                output_row = output_rows[tile_row];
+                if (output_row >= num_rows) continue;
+            } else {
+                if (tile_row >= num_rows) continue;
+                output_row = m_idx + tile_row;
+            }
+            const int4 *source = tile + box * kBoxVectors + row * kVectorsPerRow + (column ^ (swizzle_base + row) % 8);
+            auto *destination =
+                reinterpret_cast<int4 *>(output + static_cast<uint64_t>(output_row) * SHAPE_N + n_idx) +
+                box * kVectorsPerRow + column;
+            *destination = *source;
         }
-        const int4 *source = tile + row * kVectorsPerRow + (column ^ (swizzle_base + row) % 8);
-        auto *destination = reinterpret_cast<int4 *>(output + static_cast<uint64_t>(output_row) * SHAPE_N + n_idx) + column;
-        for (uint32_t box = 0; box < kNumBoxes; box++) destination[box * kVectorsPerRow] = source[box * kBoxVectors];
+    } else {
+        for (uint32_t row = threadIdx.x / kVectorsPerRow; row < kRows; row += kNumMathThreads / kVectorsPerRow) {
+            const uint32_t tile_row = chunk * kRows + row;
+            uint32_t output_row;
+            if (output_rows != nullptr) {
+                output_row = output_rows[tile_row];
+                if (output_row >= num_rows) continue;
+            } else {
+                if (tile_row >= num_rows) continue;
+                output_row = m_idx + tile_row;
+            }
+            const int4 *source = tile + row * kVectorsPerRow + (column ^ (swizzle_base + row) % 8);
+            auto *destination = reinterpret_cast<int4 *>(output + static_cast<uint64_t>(output_row) * SHAPE_N + n_idx) + column;
+            for (uint32_t box = 0; box < kNumBoxes; box++) destination[box * kVectorsPerRow] = source[box * kBoxVectors];
+        }
     }
 }
 

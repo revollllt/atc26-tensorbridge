@@ -163,11 +163,17 @@ void sm120_w4a8(const __grid_constant__ GemmParams params) {
                     const uint32_t k_block_idx = tile.k_block_idx + k_block;
 
                     if (cute::elect_one_sync()) {
+                        // In low-M grouped MoE Decode (<=32 tokens/tile), weights stream once with zero M-tile reuse
+                        // while activations are reused across N-tiles: evict weights first and retain activations in L2.
+                        constexpr uint64_t kWeightHint =
+                            (kGrouped && BLOCK_M <= 32) ? g2s::kCacheHintEvictFirst : g2s::kCacheHint;
+                        constexpr uint64_t kActHint =
+                            (kGrouped && BLOCK_M <= 32) ? g2s::kCacheHintEvictLast : g2s::kCacheHint;
                         if constexpr (!kIndexed) {
-                            g2s::load_activations(params, smem, stage_idx, k_block_idx, m_idx);
+                            g2s::load_activations<Storage, kActHint>(params, smem, stage_idx, k_block_idx, m_idx);
                         }
-                        g2s::load_weights<SHAPE_N, SHAPE_K>(params, smem, stage_idx, k_block_idx, tile.n_block_idx,
-                                                            tile.expert_id);
+                        g2s::load_weights<SHAPE_N, SHAPE_K, Storage, kWeightHint>(
+                            params, smem, stage_idx, k_block_idx, tile.n_block_idx, tile.expert_id);
                         smem.full_barriers[stage_idx]->arrive_and_expect_tx(
                             kTmaBytesPerStage - (kIndexed ? BLOCK_M * 128 : 0));
                     }
@@ -424,21 +430,9 @@ void sm120_w4a8(const __grid_constant__ GemmParams params) {
             } else {
                 const uint32_t m_idx = tile.row_begin, n_idx = tile.n_block_idx * BLOCK_N;
                 const uint32_t num_tokens = min(tile.row_end - tile.row_begin, BLOCK_M);
-                constexpr bool kStorePartialFromRegs = kGrouped && !kIndexed && BLOCK_M == 8;
-                if (kStorePartialFromRegs && num_tokens < BLOCK_M) {
-                    auto *output = static_cast<nv_bfloat16 *>(params.d);
-                    const uint32_t token = 2 * (lane_idx % 4);
-                    for (uint32_t i = 0; i < kNumSubTiles; i++) {
-                        for (uint32_t r = 0; r < 2; r++) {
-                            const nv_bfloat162 rounded = __float22bfloat162_rn(make_float2(
-                                final_accum[i][2 * r] * global_scale, final_accum[i][2 * r + 1] * global_scale));
-                            nv_bfloat16 *column = output + static_cast<uint64_t>(m_idx + token) * OUTPUT_N + n_idx +
-                                                  (i / kHalvesPerTile) * 128 + (i % kHalvesPerTile) * 64 + r_0 + 8 * r;
-                            if (token < num_tokens) column[0] = rounded.x;
-                            if (token + 1 < num_tokens) column[OUTPUT_N] = rounded.y;
-                        }
-                    }
-                } else {
+                // Always stage BF16 output via `write_stsm` + coalesced 16-byte `store_rows` (or TMA when full),
+                // avoiding uncoalesced 2-byte strided stores on partial `BLOCK_M=8` Decode tiles.
+                {
                     float2 token_scales[kOutputRows / 8];
                     #pragma unroll
                     for (uint32_t group = 0; group < kOutputRows / 8; group++) {
