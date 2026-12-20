@@ -1,206 +1,279 @@
-# TensorBridge
+<h1 align="center">TensorBridge</h1>
 
-TensorBridge is a Hopper (`sm_90a`) W4A8 GEMM and Expert-Parallel MoE library that keeps weights in
-NVFP4 (E2M1 codes, one E4M3 scale per 16 values, and a per-tensor FP32 scale) and executes them on
-Hopper's FP8 tensor cores. Each weight is dequantized in registers to FP8 by a short bridge (`exact`
-for standard NVFP4 checkpoints, or `fpma` for FPMA-aware checkpoints) and fed to WGMMA against FP8
-E4M3 activations (`group-128` by default, or `per-token`).
+<p align="center"><strong>TensorBridge: Bridging Microscaled FP4 Weights to FP8 Tensor Cores for LLM Serving</strong></p>
 
-It covers dense linear layers, MoE grouped GEMMs (`indexed`, `contiguous`, and `masked` layouts) with
-fused `GateUp + SwiGLU + FP8` epilogues and adaptive multi-token Prefill, and a **zero-dependency
-MegaMoE** runtime built directly on PyTorch symmetric memory (no DeepEP or NVSHMEM required). Its
-zero-patch vLLM 0.32 plugin serves both pre-quantized NVFP4 checkpoints and block-128 FP8 MoE
-checkpoints via on-the-fly GPU conversion (`mse_7ulp`, cutting 4-bit PPL degradation by **40%** vs
-OCP MXFP4 with zero runtime cost).
+<p align="center">
+  <a href="https://doi.org/10.1145/3828523.3857032">ATC&nbsp;’26&nbsp;paper</a> ·
+  <a href="https://github.com/revollllt/atc26-tensorbridge/tree/atc26-ae">Artifact</a> ·
+  <a href="docs/index.html"><strong>Interactive&nbsp;blog</strong></a> ·
+  <a href="#quick-start">Quick&nbsp;start</a> ·
+  <a href="#vllm">vLLM</a> ·
+  <a href="#performance">Performance</a>
+</p>
 
-It is the kernel library of the USENIX ATC '26 paper *TensorBridge: Bridging Microscaled FP4 Weights to FP8 Tensor
-Cores for LLM Serving*. The paper's artifact (evaluation scripts and the vLLM fork it used) is at tag
-[`atc26-ae`](https://github.com/revollllt/atc26-tensorbridge/tree/atc26-ae).
+TensorBridge runs dense and grouped GEMMs on Hopper with **NVFP4 weights** and **FP8 activations**.
+Each group of 16 FP4 weights shares an FP8 scale. The bridge targets `round_FP8(weight × scale / 6)`
+using integer addition in registers. The global multiplier restores the factor of six.
+In this example the group scale is 18, so the normalized factor is exactly 3.
 
-## Performance
+<p align="center">
+  <a href="docs/index.html"><img src="docs/images/register-bridge.svg" alt="With an FP8 group scale of 18, the normalized product is 3 × (18 / 6) = 9. SNC separates zero and 0.5. A one-bit carry corrects 8 to 9."></a>
+</p>
 
-### Real 78-Layer GLM-5.3 Serving & EP8 MegaMoE (8×H20, vLLM 0.32)
+<p align="center">
+  <a href="docs/index.html"><strong>How TensorBridge Turns NVFP4 into FP8 in Registers →</strong></a><br>
+  Subnormal conversion (SNC) separates zero from 0.5. A bit packed into each scale corrects FP8 rounding.
+</p>
 
-On an 8× NVIDIA H20 node (`DP=2, TP=4, EP=8`, FP8 KV cache, GLM-5.3 FP8 checkpoint):
-- **Long-Context Decode (`80K + 600`, `DCP=4`)**: `tb_nvfp4_megamoe` ranks **#1 at all 6 concurrencies
-  (`C=1..40`: `21.72–36.60 ms` TPOT, `1,010 tok/s` at `C=40`)** while saving **+3.25–4.18 GiB** of KV
-  cache capacity over AG/RS workspaces.
-- **Long-Context Prefill (`50K–320K × 0%/90%` cache hit)**: `tb_nvfp4_fp8_g128` and `tb_nvfp4_megamoe`
-  win **5/8** workloads (remaining 3 within `0.12%–0.25%` of `humming_mxfp4_g128`) and outperform
-  W4A16 `humming_nvfp4` by **6.7%–13.4%**.
-- **Single-Layer EP8 MoE & Accuracy**: `tb_nvfp4_megamoe` beats `sgl_pr53_sm90_mxfp4_megamoe` by
-  **1.13×–1.81×** and `sgl_pr53_sm90_fp8_megamoe` by **1.10×–1.38×** across `T=1..128` (uniform, CUDA
-  Graph). On full-model accuracy (`mse_7ulp`), `tb_nvfp4_megamoe` and `tb_nvfp4_fp8_g128` achieve
-  **2.8610 / 2.8596** WikiText-2 PPL (`+0.058 / +0.057` vs native FP8 `2.8027`, **38%–40% less
-  degradation** than `humming_mxfp4_g128` `2.8973`), and on vLLM's upstream 5-shot GSM8K
-  (`tests/evals/gsm8k/gsm8k_eval.py`, N=1,319), `tb_nvfp4_megamoe` ranks **#1 in both accuracy
-  (`92.04%` vs native FP8 `91.43%`, `+1.74 pp` over `humming_mxfp4_g128` `90.30%`) and throughput
-  (`1,089.5 tok/s`, `1.39×` vs `humming_mxfp4_g128`)**.
+## Quick start
 
-![8xH20 GLM-5.3 PD Serving](docs/images/h20_glm53_pd_serving.png)
-![8xH20 GLM-5.3 EP8 MegaMoE & WikiText-2 PPL](docs/images/h20_ep8_megamoe_and_ppl.png)
-
-### Kernel Microbenchmarks (H20 Grouped MoE & H100/H20 Dense FFN)
-
-HBM-streamed (L2-rotated) CUDA-Graph single-GEMM throughput on GLM-5.3 EP MoE shapes (H20, `--bridge exact`)
-and dense FFN shapes (H100 SXM and H20):
-
-![H20 GLM-5.3 EP Grouped GEMM](docs/images/h20_ep_glm53_grouped_gemm.png)
-
-| | |
-| --- | --- |
-| ![H100 dense](docs/images/h100_dense8_ffn_6144x7168.png) | ![H20 dense](docs/images/h20_dense8_ffn_2560x640.png) |
-
-## Requirements
-
-- A Hopper GPU (`sm_90a`). The selection rule has device classes for H100 SXM (`NVIDIA H100 80GB HBM3`) and H20
-  (`NVIDIA H20`); any other `sm_90` device borrows the nearest class by SM count, with a warning.
-- Python 3.12, PyTorch (tested with 2.13.0 and its Triton), CUDA 12.8 or newer (13 recommended), GCC 11 or newer
-  for the C++ launcher.
-- Optional: vLLM 0.32.0 (for the serving plugin and benchmark baselines), `humming-kernels` 0.1.17 (for
-  `tb_nvfp4_fp8` and benchmarks).
-
-## Installation
+Use a **Hopper GPU** (`sm_90a`), Python 3.12, PyTorch with Triton, CUDA 12.8 or newer, and GCC 11 or newer.
+The project was tested with PyTorch 2.13.0. Choose the CUDA extra that matches PyTorch’s CUDA major version.
 
 ```bash
-pip install --no-build-isolation ".[cu13]"          # or ".[cu12]"; -e for development
-pip install --no-build-isolation ".[cu13,vllm]"     # with the vLLM plugin
+git clone https://github.com/revollllt/atc26-tensorbridge.git
+cd atc26-tensorbridge
+pip install --no-build-isolation ".[cu13]"  # Use .[cu12] for CUDA 12
 ```
 
-The `cu12` / `cu13` extras install NVRTC, the CUDA headers, and `cuda-python` from wheels matching PyTorch's CUDA
-major version; without them a system CUDA under `/usr/local/cuda*` is used. The first call builds the C++ launcher
-(about a minute) and compiles each kernel with NVRTC (seconds); both are cached on disk.
-
-| Environment variable | Effect |
-| --- | --- |
-| `TENSORBRIDGE_CACHE_DIR` | kernel, launcher, and autotune cache (default `~/.tensorbridge/cache`) |
-| `TENSORBRIDGE_AUTOTUNE=1` | the vLLM plugin autotunes the batch sizes vLLM captures in CUDA graphs |
-| `TENSORBRIDGE_NUM_SMS` | caps the SMs the kernels use (otherwise uses all SMs of the current context) |
-
-## Usage
-
-### Dense GEMM
+Start with a bias-free linear layer. `from_float` quantizes and prepares the weights once.
+The layer quantizes each input row to FP8 and returns BF16 output.
 
 ```python
 import torch
-import tensorbridge
-from tensorbridge.quant import fp8, nvfp4
+import tensorbridge as tb
 
-w = torch.randn(8192, 8192, dtype=torch.bfloat16, device="cuda")                 # [N, K]
-weight = nvfp4.prepare(*nvfp4.quantize(w))         # once per layer: packed codes, scales, global scale -> kernel layout
-a, a_scale = fp8.quantize(torch.randn(16, 8192, dtype=torch.bfloat16, device="cuda"))  # FP8 [M, K], FP32 [M, 1]
-out = tensorbridge.fp8_nvfp4_gemm(a, a_scale, weight)                            # BF16 [M, N]
+weights = torch.randn(8192, 4096, device="cuda", dtype=torch.bfloat16)  # [N, K]
+inputs = torch.randn(16, 4096, device="cuda", dtype=torch.bfloat16)     # [M, K]
 
-layer = tensorbridge.NVFP4Linear.from_float(w)    # bias-free linear layer
-y = layer(torch.randn(16, 8192, dtype=torch.bfloat16, device="cuda"))
+layer = tb.NVFP4Linear.from_float(weights)
+output = layer(inputs)  # [16, 8192], BF16
 ```
 
-- `nvfp4.prepare(packed, scale, global_scale=None, clamp_scale=False, bridge="exact")` takes a checkpoint's codes
-  (`uint8 [N, K / 2]`), E4M3 scales (`[N, K / 16]`), and global scale (the multiplier; `compressed-tensors` stores
-  its inverse). `N` must be a multiple of 8 and `K` of 16; sizes other than multiples of 128 are zero-padded. Raw
-  scale bytes above `0x7E` raise unless `clamp_scale=True`.
-- `bridge="exact"` (the default) feeds the tensor cores the exact E4M3 rounding of every weight times its scale
-  for standard NVFP4 checkpoints; `bridge="fpma"` runs the FPMA approximation for FPMA-aware checkpoints.
-- For `[1, 128]` group-scaled dense GEMMs, use `tensorbridge.serving.prepare_linear(..., input_quant="group_128")`
-  and `tensorbridge.serving.linear(...)` (default `input_quant="group_128"`).
-- `enable_pdl=True` launches with programmatic dependent launch; it pays off right after `fp8.quantize` /
-  `fp8.quantize_group_128`, which release their dependent early.
+The first call builds the C++ launcher and compiles kernels with NVRTC. Subsequent calls reuse the disk cache.
+For routed experts, see [grouped GEMM](#grouped-gemm). To serve a checkpoint, see the [vLLM plugin](#vllm).
 
-### MoE Grouped GEMM & MegaMoE
+## Kernels
+
+### Dense GEMM
+
+The lower-level API separates weight preparation from activation quantization. This example reuses
+the tensors above and computes one FP32 scale per row of FP8 activations.
 
 ```python
-experts = nvfp4.prepare_experts(packed, scale, global_scale)   # [E, N, K / 2], [E, N, K / 16], [E]; N, K multiples of 128
-out = tensorbridge.fp8_nvfp4_grouped_gemm(a, a_scale, experts, routing, m)
+from tensorbridge.quant import fp8, nvfp4
+
+prepared = nvfp4.prepare(*nvfp4.quantize(weights))  # Once per layer
+activations, scales = fp8.quantize(inputs)           # E4M3 [M, K], FP32 [M, 1]
+output = tb.fp8_nvfp4_gemm(activations, scales, prepared, enable_pdl=True)
 ```
 
-One launch computes every expert's rows. `routing` is one of:
+`enable_pdl=True` lets the GEMM launch early when the preceding operation is `fp8.quantize`.
+For group-128 activation scales, use [`serving.prepare_linear` and `serving.linear`](tensorbridge/serving.py)
+with `input_quant="group_128"`, their default.
 
-- `ContiguousRouting(expert_offsets)`: `a` grouped by expert; expert `e` owns rows `offsets[e]:offsets[e + 1]`
-  (`int64 [E + 1]`).
-- `MaskedRouting(expert_counts)`: `a` is `E` blocks of `a.size(0) // E` rows; expert `e` owns the first
-  `counts[e]` rows of block `e` (`int32 [E]`).
-- `IndexedRouting(sorted_ids, expert_ids, num_tokens_padded, block_m, top_k)`: routes sorted by expert and padded
-  per tile, as vLLM's `moe_align_block_size` builds them; `block_m` must match
-  `tensorbridge.select_config(m, n, k, E, "indexed", top_k=top_k).block_m`.
+<details>
+<summary><strong>Checkpoint layout, rounding and scale limits</strong></summary>
 
-`m` is the routed row count that selects the config (the routing stays on the device, so calls are CUDA-graph safe).
-Grouped GEMMs never split K, so outputs are deterministic. For fused `GateUp + SwiGLU + FP8` and
-MegaMoE, see `tensorbridge.megamoe`, `tensorbridge.nvlink_ep`, and [`docs/MEGAMOE.md`](docs/MEGAMOE.md).
+For an existing checkpoint, call `nvfp4.prepare(packed, scale, global_scale)` directly.
 
-### vLLM
+| Argument | Checkpoint layout |
+| --- | --- |
+| `packed` | `uint8 [N, K/2]` with two E2M1 codes per byte |
+| `scale` | E4M3 `[N, K/16]` with one scale per 16 weights |
+| `global_scale` | FP32 `[1]` multiplier for the whole tensor |
+
+ModelOpt stores the multiplier directly. For compressed-tensors, invert the stored global scale before calling `prepare`.
+
+For standard NVFP4 checkpoints, the default `bridge="exact"` targets one E4M3 rounding of
+`v × σ / 6`, where `v` is the signed E2M1 value and `σ` is its group scale.
+Preparation folds the factor of six into the global multiplier.
+Use `bridge="fpma"` for checkpoints quantized with the FPMA approximation in mind.
+
+- Raw scale bytes `0x23–0x7E` give the target round-to-nearest-even result for all eight magnitudes.
+- For `0x1C–0x22`, only magnitude 0.5 differs from the reference. [Inspect the CPU check](docs/index.html#matrix).
+- Below `0x1C`, preparation zeroes the group. Above `0x7E`, it raises unless `clamp_scale=True` changes the input.
+
+See [weight preparation](tensorbridge/quant/nvfp4.py) and the [register lookup](tensorbridge/include/tensorbridge/dequant/fpma.cuh).
+
+</details>
+
+### Grouped GEMM
+
+Reuse the tensors above to run two experts in one launch. The first expert gets six rows and the
+second gets ten. Each expert has its own NVFP4 weights and global multiplier.
+
+```python
+expert_weights = weights.view(2, 4096, 4096)  # [E, N, K]
+packed, scale, global_scale = nvfp4.quantize_modelopt(expert_weights, bridge="exact")
+experts = nvfp4.prepare_experts(packed, scale, global_scale)
+
+offsets = torch.tensor([0, 6, 16], device="cuda", dtype=torch.int64)
+routing = tb.ContiguousRouting(offsets)
+output = tb.fp8_nvfp4_grouped_gemm(activations, scales, experts, routing, m=16)  # [16, 4096]
+```
+
+Choose a [routing object](tensorbridge/gemm.py) to match the input layout.
+
+- `tb.ContiguousRouting(expert_offsets)` uses `int64 [E+1]` offsets into rows grouped by expert.
+- `tb.MaskedRouting(expert_counts)` uses `int32 [E]` counts to select the valid prefix of each expert’s fixed-capacity block.
+- `tb.IndexedRouting(sorted_ids, expert_ids, num_tokens_padded, block_m, top_k)` takes routes sorted
+  and padded per expert, as produced by vLLM’s `moe_align_block_size`.
+
+`m` is a row-count hint for kernel selection. Routing metadata stays on the GPU for CUDA graph replay.
+For indexed routing, use the `block_m` returned by `tb.select_config(m, n, k, E, "indexed", top_k=top_k)`.
+
+[MegaMoE](docs/MEGAMOE.md) uses PyTorch symmetric memory and NVLink for single-node expert parallelism
+with up to eight ranks. It supports fused GateUp, SwiGLU and FP8 quantization without requiring DeepEP or NVSHMEM.
+
+## vLLM
+
+The vLLM 0.32.0 plugin registers through `vllm.general_plugins`. Install it from the repository root.
+Replace `NVFP4_MODEL` or `FP8_MODEL` with a checkpoint path or model ID.
 
 ```bash
 pip install --no-build-isolation ".[cu13,vllm]"
-vllm serve MODEL --additional-config '{"tensorbridge":{"linear":true}}'                                  # NVFP4 linear layers (group-128 default)
-vllm serve MODEL --additional-config '{"tensorbridge":{"preset":"tb_nvfp4_fp8","strict_moe":true}}'      # EP8 NVFP4 x per-token FP8
-vllm serve MODEL --additional-config '{"tensorbridge":{"preset":"tb_nvfp4_fp8_g128","strict_moe":true}}' # EP8 NVFP4 x group-128 FP8 (adaptive fused SwiGLU)
-vllm serve MODEL --additional-config '{"tensorbridge":{"preset":"tb_nvfp4_megamoe","strict_moe":true}}'  # Single-node MegaMoE + Contiguous Prefill
+
+# Dense linear layers in an existing NVFP4 checkpoint
+vllm serve NVFP4_MODEL --dtype bfloat16 \
+  --additional-config '{"tensorbridge":{"linear":true}}'
+
+# Routed experts in a block-128 FP8 MoE checkpoint on one NVLink node
+vllm serve FP8_MODEL --dtype bfloat16 --data-parallel-size 8 \
+  --enable-expert-parallel --all2all-backend allgather_reducescatter \
+  --additional-config '{"tensorbridge":{"preset":"tb_nvfp4_megamoe","strict_moe":true}}'
 ```
 
-| Preset | Precision (W × A) | Transport & Execution | Best For |
-| --- | --- | --- | --- |
-| `tb_nvfp4_fp8` | Exact NVFP4 × per-token FP8 | BF16 AG/RS + `HummingGroupedExperts` with TensorBridge NVFP4 GEMMs | Apples-to-apples per-token FP8 Decode |
-| `tb_nvfp4_fp8_g128` | Exact NVFP4 × group-128 FP8 | FP8 AG/RS, adaptive fused SwiGLU+FP8 (`BN=256`) / Prefill (`BN=128`) | Highest Prefill throughput & top accuracy |
-| `tb_nvfp4_megamoe` | Exact NVFP4 × group-128 FP8 | Single-node `NVLinkSymmetricEP` MegaMoE (`T ≤ 256`) + Contiguous Prefill | Lowest Decode TPOT, competitive Prefill, +3.25–4.18 GiB KV |
+Existing NVFP4 checkpoints use their own quantization metadata, including compressed-tensors,
+ModelOpt and ModelOptMixed. For block-128 FP8 checkpoints the presets convert only routed experts to
+NVFP4 at load time. Attention, dense layers and shared experts stay in FP8. In the second example,
+`strict_moe` turns the default fallback warning into an error for unsupported MoE layers.
 
-The plugin registers through `vllm.general_plugins` (`tensorbridge.vllm_plugin:register`). Existing NVFP4 checkpoints
-(`compressed-tensors`, `ModelOpt`, or `ModelOptMixed`) load directly regardless of offline quantizer (RTN, AWQ,
-GPTQ, Four-Over-Six, MSE-opt, etc.); `--quantization` is not needed. For block-128 FP8 checkpoints (such as GLM-5.3),
-the presets convert routed experts on-the-fly on GPU to standard ModelOpt NVFP4 (`nvfp4_quant_mode`: `mse_7ulp`
-default, `four_over_six`, `bridge_aware`, or `rtn`), keeping dense layers and shared experts in native FP8.
-All activation quantization options (`linear_quant`, `moe_gate_up_quant`, `moe_down_quant`) default to `group_128`.
+| Preset | FP8 inputs and routing |
+| --- | --- |
+| `tb_nvfp4_fp8` | Per token. BF16 all-gather and reduce-scatter with Humming’s grouped pipeline and W4A8 GEMMs. |
+| `tb_nvfp4_fp8_g128` | Group of 128. FP8 all-gather and reduce-scatter with fused or interleaved SwiGLU. |
+| `tb_nvfp4_megamoe` | Group of 128. NVLink MegaMoE up to 256 tokens per rank by default, then contiguous prefill. |
 
-Full preset definitions, options, and scope are documented in [`docs/VLLM_MOE.md`](docs/VLLM_MOE.md), and the
-MegaMoE & Prefill architecture with verified 8×H20 GLM-5.3 tables is in [`docs/MEGAMOE.md`](docs/MEGAMOE.md). Kernel, EP8 layer, serving, and WikiText-2 evaluation commands are in
-[`benchmarks/README.md`](benchmarks/README.md).
+The default on-load quantizer is `mse_7ulp`. The alternatives are `four_over_six`, `bridge_aware` and `rtn`.
+The per-token Humming preset also needs `humming-kernels==0.1.17`.
+See the [integration guide](docs/VLLM_MOE.md) for existing NVFP4 experts, dispatch options and checkpoint formats.
 
-### Autotune (opt-in)
+## Performance
+
+The [reported GLM-5.3 measurements](docs/MEGAMOE.md) use the 78-layer model on one **8× H20** NVLink node
+with CUDA 13.1, PyTorch 2.13.0 and vLLM 0.32.0.
+The [benchmark guide](benchmarks/README.md) gives the commands for each experiment.
+
+### Long-context serving
+
+These runs use DP2, TP4, EP8 and an FP8 KV cache. Decode also uses DCP4.
+
+| Workload | Result |
+| --- | --- |
+| 80K input, 600 output, 6 concurrency levels | MegaMoE had the lowest mean time per output token at all six levels, from **21.72 ms** at concurrency 1 to **36.60 ms** at 40. Aggregate throughput reached **1,010 tokens/s** at 40. |
+| 50K–320K input, 0% or 90% prefix cache hit | A TensorBridge group-128 preset had the lowest mean time to first token in **5 of 8** cases. In the other three, the best TensorBridge time was within **0.25%** of Humming MXFP4 group-128. |
+
+For each prefill workload, take the lower mean TTFT of the two TensorBridge group-128 presets.
+Compared with Humming NVFP4 (W4A16), this gives **6.7–12.8% lower TTFT** across the eight workloads,
+using `1 − min(TTFT_g128, TTFT_megamoe) / TTFT_humming_nvfp4`.
+MegaMoE also left **3.25–4.18 GiB** more space for the KV cache than the all-gather and reduce-scatter paths.
+
+![GLM-5.3 prefill time to first token and decode time per output token on eight H20 GPUs](docs/images/h20_glm53_pd_serving.png)
+
+### MoE layer and model quality
+
+For a single EP8 layer with uniform routing and 1–128 tokens per rank, MegaMoE delivered
+**1.13–1.81×** speedup over the SGLang MXFP4 MegaMoE implementation and **1.10–1.38×** over its FP8
+implementation, using median CUDA graph latency. Humming MXFP4 group-128 was faster at 8, 16 and 32 tokens per rank.
+
+The full-model evaluation used **BF16 KV**. It measures five-shot GSM8K accuracy on 1,319 questions
+and WikiText-2 perplexity (PPL) on 141 windows of 2,048 tokens. The four-bit runs used DP8, TP1 and EP8 with `mse_7ulp`.
+Native FP8 ran in eager mode at DP1, TP8 and EP8.
+
+| Setup | PPL ↓ | GSM8K ↑ |
+| --- | ---: | ---: |
+| Native FP8 | 2.8027 | 91.43% |
+| Tensor<wbr>Bridge MegaMoE | 2.8610 | 92.04% |
+| Tensor<wbr>Bridge group-128 | 2.8596 | 91.13% |
+| Humming NVFP4 | 2.8612 | 91.89% |
+| Humming MXFP4 group-128 | 2.8973 | 90.30% |
+
+On WikiText-2, the two TensorBridge presets reduced the PPL increase over native FP8 by **38–40%**
+relative to Humming MXFP4 group-128. On GSM8K, MegaMoE processed **1,089.5 tokens/s** versus
+781.9 for Humming MXFP4 group-128, with a 1.74 percentage point difference in accuracy.
+
+<details>
+<summary><strong>EP8 layer, perplexity and single-GPU kernel charts</strong></summary>
+
+![Median EP8 layer latency and WikiText-2 perplexity](docs/images/h20_ep8_megamoe_and_ppl.png)
+
+The single-GPU charts use CUDA graph replay with rotating weight copies to stream from HBM.
+The H20 grouped GEMMs use GLM-5.3 expert shapes and the exact bridge.
+
+![H20 GLM-5.3 grouped GEMM throughput](docs/images/h20_ep_glm53_grouped_gemm.png)
+
+| H100 SXM dense FFN | H20 dense FFN |
+| --- | --- |
+| ![H100 dense GEMM](docs/images/h100_dense8_ffn_6144x7168.png) | ![H20 dense GEMM](docs/images/h20_dense8_ffn_2560x640.png) |
+
+</details>
+
+## Configuration and limits
+
+- **Hardware.** The selection rules cover H100 SXM and H20. Other SM90 devices use the closest profile by SM count with a warning.
+- **Shapes.** Dense weights require N divisible by 8 and K divisible by 16. Preparation pads them to multiples of 128. Grouped weights require both N and K divisible by 128.
+- **Numerics.** Output is BF16. Dense Stream-K tiles with three or more slices accumulate in arrival order and can vary by a few BF16 ULPs. Data-parallel and grouped GEMMs are deterministic.
+
+<details>
+<summary><strong>JIT cache, environment variables and optional autotuning</strong></summary>
+
+The CUDA extras install NVRTC, CUDA headers and `cuda-python`. Without an extra, TensorBridge uses the system toolkit.
+
+- `TENSORBRIDGE_CACHE_DIR` sets the kernel, launcher and tuning cache location. It defaults to `~/.tensorbridge/cache`.
+- `TENSORBRIDGE_AUTOTUNE=1` tunes batch sizes captured by the vLLM plugin.
+- `TENSORBRIDGE_NUM_SMS` limits the SM count within the current context.
+
+For standalone tuning, pass the batch sizes and the weight dimensions. Candidate compilation uses a spawn process pool.
 
 ```python
-if __name__ == "__main__":       # candidates compile in a spawn process pool
-    tensorbridge.autotune([1, 2, 4, 8, 16, 32, 64, 128], n, k)   # before CUDA graph capture of these M
+import tensorbridge as tb
+
+if __name__ == "__main__":
+    tb.autotune([1, 2, 4, 8, 16, 32, 64, 128], 8192, 4096)
 ```
 
-For each `M` a CUDA graph will capture, autotune times the rule's config and up to 15 legal neighbors with weights
-streamed from DRAM, keeps a candidate only if it is faster in every round, and caches results on disk per device
-and source version. `autotune_grouped(ms, n, k, num_experts, top_k, layout)` does the same for grouped calls.
+For each batch size, the tuner compares the rule-selected configuration with up to 15 legal neighbors
+using streamed weights. A candidate must win every round. Results are cached by device and source version.
+Use `tb.autotune_grouped(ms, n, k, num_experts, top_k, layout)` for grouped calls.
 
-## Limitations
-
-- Hopper (`sm_90a`) only; BF16 output; FP8 E4M3 activations (`group-128` default, or `per-token` FP32 scales).
-- Dense weights: `N` a multiple of 8, `K` of 16. Grouped weights: `N` and `K` multiples of 128.
-- Weight scale bytes at most `0x7E` (`clamp_scale` otherwise); groups with a byte below `0x1C` are zeroed.
-- Dense calls split with Stream-K into three or more slices per tile accumulate in arrival order (within a few BF16
-  ULPs); data-parallel and grouped calls are deterministic.
-- Selection constants exist for H100 SXM and H20; other `sm_90` devices borrow the nearest class by SM count.
+</details>
 
 ## Repository
 
-```text
-tensorbridge/        kernels, JIT, modular C++ launcher, heuristics, profiles, quantization, serving, MegaMoE & NVLink EP
-  ├── vllm/          vLLM 0.32 plugin, MoE adapters, 3 public presets, Humming wrapper, native FP4 baselines
-  └── vllm_plugin.py vLLM general plugin entry-point shim (`tensorbridge.vllm_plugin:register`)
-benchmarks/          Level 1 GEMM (`compare.py`), Level 2 EP8 layer, Level 3 serving/PD (`serve_common.py`), WikiText-2 PPL
-tests/               CPU & GPU unit tests (`test_*.py`) and 8-GPU NVLink EP verification
-docs/                vLLM MoE guide (`VLLM_MOE.md`), MegaMoE architecture (`MEGAMOE.md`), README figures (`images/`)
-README.md  LICENSE  NOTICE  CONTRIBUTING.md  pyproject.toml
-```
-
-See [`CONTRIBUTING.md`](CONTRIBUTING.md), [`docs/VLLM_MOE.md`](docs/VLLM_MOE.md),
-[`docs/MEGAMOE.md`](docs/MEGAMOE.md), and [`benchmarks/README.md`](benchmarks/README.md).
+- **Hopper kernels** · [Per-token GEMM](tensorbridge/include/tensorbridge/impls/sm90_w4a8_ptoken.cuh) · [Group-128 GEMM](tensorbridge/include/tensorbridge/impls/sm90_w4a8_pgroup.cuh) · [MegaMoE](tensorbridge/include/tensorbridge/impls/sm90_w4a8_megamoe.cuh)
+- **Runtime** · [Kernel selection and JIT](tensorbridge/jit/runtime.py) · [Autotuning](tensorbridge/jit/autotune.py) · [NVLink EP](tensorbridge/nvlink_ep.py)
+- **Serving** · [vLLM plugin](tensorbridge/vllm/plugin.py) · [MoE presets](tensorbridge/vllm/presets.py) · [Benchmarks and evaluation](benchmarks/README.md)
 
 ## Citation
 
+The [ATC ’26 artifact](https://github.com/revollllt/atc26-tensorbridge/tree/atc26-ae)
+contains the evaluation scripts and vLLM fork used for the [paper](https://doi.org/10.1145/3828523.3857032).
+The [artifact evaluation results](https://sysartifacts.github.io/atc2026/results) cover that release.
+
 ```bibtex
 @inproceedings{zou2026tensorbridge,
-  title     = {TensorBridge: Bridging Microscaled FP4 Weights to FP8 Tensor Cores for LLM Serving},
+  title     = {{TensorBridge}: Bridging Microscaled {FP4} Weights to {FP8} Tensor Cores for {LLM} Serving},
   author    = {Zou, Jiaxiang and Chen, Yonghao and Meng, Rui and Wu, Ruilong and Chen, Xinyu},
-  booktitle = {Proceedings of the 2026 USENIX Annual Technical Conference (USENIX ATC '26)},
-  year      = {2026}
+  booktitle = {Proceedings of the 2026 ACM SIGOPS Annual Technical Conference},
+  pages     = {1784--1798},
+  year      = {2026},
+  doi       = {10.1145/3828523.3857032}
 }
 ```
 
-## License
+## Contributing and license
 
-Apache-2.0 (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)). The vendored CuTe and CUTLASS 4.8.1 headers under
-`tensorbridge/third_party/cutlass` are BSD-3-Clause (NVIDIA).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and [benchmarks/README.md](benchmarks/README.md#tests)
+for tests. TensorBridge is licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) and the
+[vendored dependencies](tensorbridge/third_party/README.md) for the BSD-3-Clause CuTe and CUTLASS 4.8.1 headers.

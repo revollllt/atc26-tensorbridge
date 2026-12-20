@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 480" width="900" height="480" role="img" aria-labelledby="title description">
+  <title id="title">How TensorBridge combines an FP4 weight and an FP8 scale</title>
+  <desc id="description">With group scale 18, the normalized factor is exactly 18 divided by 6, or 3. An FP4 weight of 3 times 3 is 9. The kernel adds the encoded weight term 41 to the prepared byte 121, then shifts the sum right to obtain the E4M3 byte 0x51 for 9. SNC separates zero from 0.5. A carry corrects 8 to 9.</desc>
+  <style>
+    svg {
+      --paper: #fcfbf8; --ink: #17283e; --soft: #475f77; --line: #cbd7e1;
+      --blue: #14569f; --sky: #e6f0fc; --edge: #aec9e6;
+      --orange: #a44604; --sand: #ffead2; --purple: #75419b; --lilac: #eee5f7;
+    }
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --paper: #111c2b; --ink: #eff6fc; --soft: #b2c5d8; --line: #3c5166;
+        --blue: #9dd0ff; --sky: #1c3652; --edge: #416a90;
+        --orange: #ffb574; --sand: #51321e; --purple: #d9bdff; --lilac: #35244b;
+      }
+    }
+    text { font: 16px Arial, Helvetica, sans-serif; fill: var(--ink) }
+    .mid { text-anchor: middle }
+    .heading { font-weight: 700; font-size: 18px }
+    .value { font-size: 28px; font-weight: 700; fill: var(--blue) }
+    .mono { font: 16px Menlo, Consolas, monospace }
+    .bits { font: 600 18px Menlo, Consolas, monospace; letter-spacing: 3px }
+    .table-head { font-size: 13px; fill: var(--soft); font-weight: 600; letter-spacing: .3px }
+    .op { fill: var(--soft); font-size: 25px; font-weight: 600 }
+    .label { fill: var(--soft); font-size: 15px }
+    .blue { fill: var(--blue); font-weight: 700 }
+    .orange { fill: var(--orange); font-weight: 700 }
+    .purple { fill: var(--purple); font-weight: 700 }
+    .line { fill: none; stroke: var(--line); stroke-width: 1.4 }
+    .arrow { stroke: var(--soft); stroke-width: 1.6; fill: none; stroke-linejoin: round; stroke-linecap: round }
+    .wide .byte { fill: var(--sky); stroke: var(--edge) }
+    .small { display: none }
+    @media (max-width: 680px) {
+      .wide { display: none }
+      .small { display: inline }
+    }
+    .small text { font-size: 32px }
+    .small .value { font-size: 44px }
+    .small .heading { font-size: 35px }
+    .small .mono { font: 30px Menlo, Consolas, monospace }
+  </style>
+  <rect x="1" y="1" width="898" height="478" rx="12" fill="var(--paper)" stroke="var(--line)"/>
+  <g class="wide">
+    <g class="mid">
+      <text x="140" y="32" class="heading">FP4 weight <tspan class="label">· E2M1</tspan></text>
+      <text x="424" y="32" class="heading">FP8 factor <tspan class="label">· 18 ÷ 6</tspan></text>
+      <text x="764" y="32" class="heading">FP8 for WGMMA <tspan class="label">· E4M3</tspan></text>
+      <text x="140" y="68" class="value">3</text>
+      <text x="277" y="69" class="op">×</text>
+      <text x="424" y="68" class="value">3</text>
+      <text x="600" y="69" class="op">=</text>
+      <text x="764" y="68" class="value">9</text>
+      <text x="140" y="95" class="bits">0101</text>
+      <text x="424" y="95" class="bits">01000100</text>
+      <text x="764" y="95" class="bits">01010001</text>
+      <path d="M47 107v55m-5-7 5 7 5-7 M314 107v55m-5-7 5 7 5-7 M864 162v-55m-5 7 5-7 5 7" class="arrow"/>
+      <text x="140" y="124" class="label">Align the FP4 code</text>
+      <text x="140" y="146" class="mono">(5 &lt;&lt; 2) = 20</text>
+      <text x="424" y="124" class="label">Scale 18 → 0x59 · <tspan class="orange">d = 1</tspan></text>
+      <text x="424" y="146" class="mono">89 − 28 − <tspan class="orange">1</tspan> = 60</text>
+      <text x="764" y="124" class="label">Shift, then decode 0x51</text>
+      <text x="764" y="146" class="mono">162 &gt;&gt; 1 = 81</text>
+      <rect x="38" y="166" width="204" height="39" rx="5" class="byte"/>
+      <rect x="310" y="166" width="228" height="39" rx="5" class="byte"/>
+      <rect x="662" y="166" width="204" height="39" rx="5" class="byte"/>
+      <text x="140" y="192" class="bits">0010100<tspan class="orange">1</tspan></text>
+      <text x="277" y="194" class="op">+</text>
+      <text x="424" y="192" class="bits">0111100<tspan class="orange">1</tspan></text>
+      <text x="600" y="194" class="op">=</text>
+      <text x="764" y="192" class="bits">101000<tspan class="orange">10</tspan></text>
+      <text x="140" y="230" class="mono">2 × 20 + <tspan class="orange">1</tspan> = 41</text>
+      <text x="424" y="230" class="mono">Q = 2 × 60 + <tspan class="orange">1</tspan> = 121</text>
+      <text x="764" y="230" class="mono">41 + 121 = 162</text>
+    </g>
+    <path d="M22 248h856 M448 263v148" class="line"/>
+    <circle cx="39" cy="277" r="13" fill="var(--lilac)"/>
+    <text x="39" y="283" class="mid purple">1</text>
+    <text x="63" y="283" class="heading">Zero and 0.5 lack a leading 1</text>
+    <text x="27" y="309" class="label">SNC swaps the codes. The zero marker always gives 0.</text>
+    <text x="28" y="340" class="table-head">FP4</text>
+    <text x="102" y="340" class="table-head">Code → SNC</text>
+    <text x="300" y="340" class="table-head">FP8 value</text>
+    <text x="28" y="367" class="mono">0</text>
+    <text x="102" y="367" class="mono">000 → <tspan class="purple">001</tspan></text>
+    <text x="300" y="367" class="mono"><tspan class="orange">1.5</tspan> → <tspan class="blue">0</tspan></text>
+    <text x="28" y="397" class="mono">0.5</text>
+    <text x="102" y="397" class="mono">001 → <tspan class="purple">000</tspan></text>
+    <text x="300" y="397" class="mono"><tspan class="orange">2</tspan> → <tspan class="blue">1.5</tspan></text>
+    <circle cx="480" cy="277" r="13" fill="var(--sand)"/>
+    <text x="480" y="283" class="mid orange">2</text>
+    <text x="504" y="283" class="heading">A one-ULP mantissa error</text>
+    <text x="469" y="309" class="label">With d = 1, the odd offsets for 1.5, 3 and 6 cause a carry.</text>
+    <text x="469" y="340" class="table-head">FP4</text>
+    <text x="546" y="340" class="table-head">Base → exact byte</text>
+    <text x="750" y="340" class="table-head">FP8 value</text>
+    <text x="469" y="367" class="mono">1</text>
+    <text x="546" y="367" class="mono">0x44 → 0x44</text>
+    <text x="750" y="367" class="mono">3 → <tspan class="blue">3</tspan></text>
+    <text x="469" y="397" class="mono">3</text>
+    <text x="546" y="397" class="mono"><tspan class="orange">0x50</tspan> → <tspan class="blue">0x51</tspan></text>
+    <text x="750" y="397" class="mono"><tspan class="orange">8</tspan> → <tspan class="blue">9</tspan></text>
+    <path d="M22 419h856" class="line"/>
+    <text x="28" y="455" class="label">FP8 matches at σ = 18</text>
+    <text x="218" y="455" class="mono">60 + (code &lt;&lt; 2)  <tspan class="blue">3/8</tspan></text>
+    <path d="M431 449h39m-7-5 7 5-7 5" class="arrow"/>
+    <text x="488" y="455">With SNC <tspan class="blue">5/8</tspan></text>
+    <path d="M615 449h52m-7-5 7 5-7 5" class="arrow"/>
+    <text x="687" y="455">With the carry <tspan class="blue">8/8</tspan></text>
+  </g>
+  <g class="small">
+    <g class="mid">
+      <text x="145" y="52" class="heading">FP4 weight</text>
+      <text x="416" y="52" class="heading">FP8 · 18 ÷ 6</text>
+      <text x="761" y="52" class="heading">FP8 result</text>
+      <text x="145" y="108" class="value">3</text>
+      <text x="280" y="103" class="op">×</text>
+      <text x="416" y="108" class="value">3</text>
+      <text x="587" y="103" class="op">=</text>
+      <text x="761" y="108" class="value">9</text>
+      <rect x="32" y="133" width="836" height="62" fill="var(--sky)" rx="8"/>
+      <text x="145" y="175" class="mono blue">41</text>
+      <text x="280" y="175" class="mono">+</text>
+      <text x="416" y="175" class="mono blue">121</text>
+      <text x="587" y="175" class="mono">&gt;&gt; 1 →</text>
+      <text x="761" y="175" class="mono blue">0x51</text>
+      <text x="86" y="175" class="mono">(</text>
+      <text x="478" y="175" class="mono">)</text>
+    </g>
+    <text x="35" y="248" class="heading purple">1   SNC swaps the codes for 0 and 0.5</text>
+    <text x="36" y="296" class="mono">v = 0<tspan x="200">1.5</tspan> → <tspan class="blue">0</tspan></text>
+    <text x="473" y="296" class="mono">v = 0.5<tspan x="656">2</tspan> → <tspan class="blue">1.5</tspan></text>
+    <path d="M32 324h836 M450 265v37 M450 405v37" class="line"/>
+    <text x="35" y="375" class="heading orange">2   A carry fixes mantissa rounding</text>
+    <text x="36" y="435" class="mono">v = 1<tspan x="200">3</tspan> → <tspan class="blue">3</tspan></text>
+    <text x="473" y="435" class="mono">v = 3<tspan x="656">8</tspan> → <tspan class="blue">9</tspan></text>
+  </g>
+</svg>

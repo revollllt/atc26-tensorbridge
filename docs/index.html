@@ -1,0 +1,2038 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>How TensorBridge Turns NVFP4 into FP8 in Registers</title>
+  <meta name="description" content="See why adding the encodings for 3 × 3 can give 8, how one carry restores 9 and how Hopper consumes eight signed FP8 weights in registers.">
+  <style>
+/* A paper layout with a wider column for registers and figures. */
+:root {
+  --paper: #fcfbf7;
+  --ink: #172334;
+  --muted: #526172;
+  --rule: #d6dcd9;
+  --soft: #f0f2ef;
+  --blue: #155ba9;
+  --light-blue: #e6f0fc;
+  --orange: #a84909;
+  --apricot: #ffead3;
+  --purple: #77429c;
+  --lilac: #f2e9fa;
+  --sans: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  --serif: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+  --mono: "SFMono-Regular", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --page: min(1110px, 100% - 80px);
+  --text: min(100%, 710px);
+  --fig: min(100%, 872px);
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 20px/1.58 var(--serif); -webkit-font-smoothing: antialiased; }
+a { color: var(--blue); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+a:hover { text-decoration-thickness: 2px; }
+button, select, input { font: inherit; color: inherit; cursor: pointer; touch-action: manipulation; accent-color: var(--blue); }
+button { background: transparent; border: 0; padding: 0; }
+button, a, input, summary, select { -webkit-tap-highlight-color: transparent; }
+button:disabled { opacity: .44; cursor: default; }
+:focus-visible { outline: 2px solid var(--blue); outline-offset: 4px; }
+[tabindex="-1"]:focus { outline: none; }
+[id] { scroll-margin-top: 24px; }
+.skip { position: absolute; transform: translateY(-140%); background: white; padding: 6px 15px; }
+.skip:focus { transform: none; }
+html:not(.enhanced) .live, .enhanced .fallback, [hidden] { display: none !important; }
+code, pre, output, table { font: .88em/1.55 var(--mono); font-variant-numeric: tabular-nums; }
+code { overflow-wrap: anywhere; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+pre b, em { color: var(--orange); }
+h1, h2, h3, p, figure { margin: 0; }
+h1, h2, h3 { line-height: 1.13; text-wrap: balance; }
+main, .masthead, footer { width: var(--page); margin-inline: auto; }
+.masthead, .desktop-links, .brand, .figure-top, .steps button, .transport, .player, footer, footer div {
+  display: flex; align-items: center;
+}
+.masthead, .figure-top, footer { justify-content: space-between; }
+.masthead { font: 500 14px/1.4 var(--sans); padding: 19px 0; border-bottom: 1px solid var(--rule); }
+.brand { gap: 8px; font: 700 22px/1 var(--serif); letter-spacing: -.6px; }
+.brand svg, .masthead small { color: var(--blue); }
+.masthead a, footer a { text-decoration: none; color: var(--ink); }
+.masthead a:hover, footer a:hover { color: var(--blue); }
+.desktop-links { gap: clamp(14px, 2.05vw, 30px); }
+.desktop-links a { color: var(--muted); }
+.masthead small { font: 11px var(--mono); margin-right: 3px; }
+.source-link span { color: var(--blue); font-size: 16px; }
+.compact-links, #contents { display: none; }
+#contents:target { display: grid; }
+.intro { padding: 33px 0 21px; }
+h1 { font-size: clamp(37px, 3.77vw, 45px); letter-spacing: -.042em; font-weight: 600; }
+h1 span { white-space: nowrap; }
+.subtitle { color: var(--blue); font-size: 26px; font-style: italic; line-height: 1.24; margin-top: 8px; }
+.lede { max-width: 79ch; line-height: 1.42; margin-top: 18px; text-wrap: pretty; }
+figure, .choices, .eyebrow, .hint, .readout, .action, .snc, #contents, footer, .sources { font: 15px/1.5 var(--sans); }
+.hero, .plate, .ledger { border-block: 1px solid var(--rule); }
+.hero { margin: 0 auto; padding: 15px 0 16px; }
+.figure-top { font-size: 16px; font-weight: 600; gap: 14px; line-height: 1.35; }
+.figure-top strong { font: 600 15px var(--mono); color: var(--blue); margin-left: 5px; }
+.number, .tag, .eyebrow { font: 600 12px/1.3 var(--mono); color: var(--blue); text-transform: uppercase; letter-spacing: .055em; }
+.number { margin-right: 12px; }
+/* In the opening example the numeric product stays fixed while the encoding changes. */
+.proof-choices, .proof-choices label, .proof-key, #proof-score { display:flex; align-items:center; }
+.proof-choices { gap: 22px; }
+.proof-choices label { gap: 9px; color: var(--muted); font-size: 14px; font-weight: 500; }
+#proof-scale { padding: 6px 10px; background: var(--paper); border: 1px solid #b8c6d3; border-radius: 4px; font: 600 16px var(--mono); color: var(--blue); }
+#story { display: block; width: 100%; margin: 11px auto 4px; overflow: visible; }
+#story text { text-anchor: middle; font: 600 18px var(--mono); fill: var(--ink); }
+#story .proof-title { font: 600 17px var(--sans); fill: var(--muted); }
+#story .proof-value { font: 650 34px var(--mono); fill: var(--blue); }
+#story .proof-op { font: 500 26px var(--mono); fill: var(--muted); }
+#story .proof-rule { stroke: var(--rule); fill:none; }
+#story .digit rect { fill: var(--light-blue); stroke: #c6dbef; }
+#story .digit text, #story .answer { fill: var(--blue); }
+#story .snc rect { fill: var(--lilac); stroke: #c2a8dc; }
+#story .snc text, #story .recode { fill: var(--purple); }
+#story .carry rect { fill: var(--apricot); stroke: #e1a97d; }
+#story .carry text, #story .wrong { fill: var(--orange); }
+#story .proof-flow { fill: none; stroke: var(--blue); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 1; stroke-dashoffset: var(--left); }
+#story .snc-flow { stroke: var(--purple); }
+#story .proof-detail { font-size: 20px; }
+.proof-key { gap: 6px; justify-content: space-between; color: var(--muted); font: 500 14px/1.5 var(--sans); }
+#proof-score { gap: 12px; }
+#proof-score b { font: 600 15px var(--mono); }
+#proof-score .now { color: var(--blue); }
+#proof-grid { display: grid; grid-template-columns: 55px repeat(8, minmax(0, 1fr)); gap: 5px; margin-block: 8px 13px; }
+#proof-grid > * { display: grid; grid-template-rows: 1fr 1fr; align-items: center; font: 500 16px/1.2 var(--mono); min-height: 64px; }
+#proof-grid > div { font: 600 14px var(--sans); color: var(--muted); }
+#proof-grid button { border: 1px solid #c5d1dc; border-radius: 5px; background: linear-gradient(transparent 50%,#f1f5fa 50%); }
+#proof-grid button:hover { border-color: var(--blue); }
+#proof-grid b { color: var(--blue); font-weight: 650; }
+#proof-grid button[aria-pressed="true"] { outline: 2px solid var(--blue); outline-offset: -2px; }
+#proof-grid .mismatch b { color: var(--orange); text-decoration: underline; text-underline-offset: 3px; }
+#proof-grid .recoded { background: linear-gradient(transparent 50%,var(--lilac) 50%); border-color: #bb9bd6; }
+#proof-grid .recoded b { color: var(--purple); }
+#proof-grid .rounded { background: linear-gradient(transparent 50%,var(--apricot) 50%); border-color: #e0aa80; }
+#proof-grid .rounded b { color: var(--orange); }
+#story .carry-flow { stroke: var(--orange); }
+#proof-grid button.mismatch { background: linear-gradient(transparent 50%, #fff0df 50%); }
+#word-trace .story-note { text-wrap: pretty; }
+#trace .story-note, #word-trace .story-note { max-width: none; }
+.table-modes { display: flex; flex-wrap: wrap; align-items:center; justify-content:space-between; gap:10px; }
+.base-add strong { color: var(--blue); }
+#story[data-stage="4"] ~ #proof-grid button { background: linear-gradient(transparent 50%, var(--light-blue) 50%); }
+#story[data-stage="4"] ~ #proof-grid button[aria-pressed="true"] { background: linear-gradient(transparent 50%, var(--blue) 50%); }
+#story[data-stage="4"] ~ #proof-grid button[aria-pressed="true"] b { color: white; }
+#word-trace { margin-block: 32px; }
+#word-trace .story-note { margin-block: 0; }
+@media (max-width: 830px) {
+  #story { max-width: 470px; }
+  #story text { font-size: 16px; }
+  #story .proof-title { font-size: 16px; }
+  #story .proof-detail { font-size: 17px; }
+  #story .proof-op { font-size: 21px; }
+  #proof-grid { grid-template-columns: 36px repeat(8, minmax(0, 1fr)); gap:3px; }
+  #proof-grid > * { font-size: 14px; }
+}
+@media (max-width: 640px) {
+  .proof-choices { gap: 10px; }
+  #proof-scale { padding: 6px; }
+  .proof-choices label { font-size: 13px; gap: 5px; }
+  #trace .figure-top { gap: 4px; flex-wrap: nowrap; }
+  #trace .figure-top > div:first-child { flex: 1; }
+  #trace .proof-choices { flex-shrink: 0; gap: 5px; }
+  #trace .number { display:block; margin:0 0 3px; }
+  .proof-key { font-size: 12px; gap: 4px; min-height: 32px; }
+  #proof-score { flex-shrink: 0; gap: 4px; }
+  #proof-score b { font-size: 12px; }
+  #proof-grid { gap: 2px; margin-block: 6px; grid-template-columns: 30px repeat(8, minmax(0, 1fr)); }
+  #proof-grid > * { font-size: 13px; min-height: 56px; }
+  #proof-grid > div { font-size: 12px; }
+  #story { margin-block: 5px; }
+  #proof-reset { font-size: 0; padding: 6px; }
+  #proof-reset::before { font-size: 19px; }
+  #proof-score span { display: inline-flex; align-items: center; flex-direction: column; }
+  .proof-key > span:first-child { text-wrap: balance; }
+}
+@media (max-width: 370px) {
+  #proof-grid > * { font-size: 12px; }
+  #trace .figure-top > div:first-child { font-size: 13px; }
+}
+
+#small-half { display: none; }
+#word-story { display: block; width: 100%; margin: 15px 0 14px; overflow: visible; }
+#word-story text { fill: var(--ink); font: 600 17px var(--mono); }
+#word-story .row-name { font: 600 16px var(--sans); }
+#word-story .row-detail { font: 14px var(--sans); fill: var(--muted); }
+#word-story .half-name { font: 650 18px var(--sans); }
+#word-story .scale-label { text-anchor: end; font-size: 16px; }
+#word-story .to-q { fill: var(--orange); }
+#word-story .weight { font-size: 21px; font-weight: 600; }
+#word-story .purple { fill: var(--purple); }
+#word-story .slots, #word-story .fp4, #word-story .picked, #word-story .fp8 { text-anchor: middle; }
+#word-story .fp4 rect { fill: #f4f7fa; stroke: #b7c8d9; }
+#word-story .fp4 circle { fill: var(--blue); }
+#word-story .fp4 .sel, #word-story .restored text { font-size: 15px; fill: #fff; }
+#word-story .stem { stroke: var(--blue); }
+#word-story .used rect, #word-story .picked rect { fill: var(--light-blue); stroke: #87add5; }
+#word-story .unused rect { fill: transparent; stroke: #b9c3cd; stroke-dasharray: 3 3; }
+#word-story .entry { display: none; }
+#word-story[data-stage="1"] .focus .entry { display: block; }
+#word-story[data-stage="1"] .focus .slot-number { display: none; }
+#word-story .unused text { fill: var(--muted); font-weight: 400; }
+#word-story .used text, #word-story .picked text { fill: var(--blue); }
+#word-story .route, #word-story .wire { fill: none; stroke: var(--blue); stroke-width: 1.6; stroke-dasharray: 1; }
+#word-story .spill { stroke: var(--orange); }
+#word-story .low-bit { fill: var(--orange); }
+#word-story .fp8 rect { fill: var(--light-blue); stroke: #acc8e3; }
+#word-story .fp8 .weight { fill: #134f91; }
+#word-story .fp8 .byte-code { fill: var(--blue); font-size: 15px; font-weight: 400; }
+#word-story .restored { fill: var(--purple); }
+#word-story[data-stage="0"] .to-slot, #word-story[data-stage="2"] .to-byte, #word-story[data-stage="3"] .wire { stroke-dashoffset: var(--left); }
+#word-story[data-stage="0"] :is(.slots,.to-q,.to-byte,.picked,.wire,.restored,.low-bit),
+#word-story[data-stage="1"] :is(.to-byte,.picked,.wire,.restored,.low-bit),
+#word-story[data-stage="2"] :is(.wire,.restored,.low-bit) { opacity: .33; }
+#word-story[data-stage="0"] .fp4 rect, #word-story[data-stage="1"] .used rect, #word-story[data-stage="2"] .picked rect { stroke: var(--blue); stroke-width: 1.6; }
+#word-story[data-stage="3"] .focus .spill.tracked { stroke-width: 2.8; }
+#word-story[data-stage="3"] .focus .fp8.tracked rect { stroke: var(--purple); stroke-width: 2; }
+#word-story[data-stage="4"] .fp8 rect { fill: var(--blue); stroke: var(--blue); }
+#word-story[data-stage="4"] .fp8 .weight, #word-story[data-stage="4"] .fp8 .byte-code { fill: white; }
+.steps { display: grid; grid-template-columns: repeat(5, 1fr); }
+.steps button { justify-content: center; gap: 8px; min-height: 42px; color: var(--muted); font-weight: 520; }
+.steps span { border: 1px solid #b8c1cb; font: 500 13px/23px var(--mono); width: 25px; height: 25px; border-radius: 50%; }
+.steps .done span { border-color: #86aad4; color: var(--blue); }
+.steps button:hover, .steps [aria-current="step"] { color: var(--blue); }
+.steps [aria-current="step"] { font-weight: 700; }
+.steps [aria-current="step"] span { background: var(--blue); color: white; border-color: var(--blue); }
+.timeline { display: block; width: 100%; margin: 0 0 7px; height: 20px; appearance: none; background: linear-gradient(to right, var(--blue) var(--progress), var(--rule) var(--progress)) center / 100% 2px no-repeat; }
+.timeline::-webkit-slider-thumb { appearance: none; width: 12px; height: 12px; border-radius: 50%; background: var(--blue); }
+.timeline::-moz-range-thumb { width: 12px; height: 12px; border: none; border-radius: 50%; background: var(--blue); }
+.player { gap: 24px; }
+.transport { gap: 6px; }
+.transport button { display: flex; align-items: center; justify-content: center; min-width: 34px; height: 34px; border: 1px solid var(--rule); border-radius: 5px; background: #fff; }
+.transport svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.transport .play { font-size: 14px; font-weight: 600; min-width: 88px; gap: 8px; }
+.play::before { content: ""; width: 0; height: 0; border-block: 5px solid transparent; border-left: 8px solid; }
+.play.playing::before { width: 4px; height: 11px; border: 0; border-inline: 3px solid; }
+.transport :enabled:hover, .reset:hover, .action:hover, .choices button:hover { background: var(--light-blue); color: var(--blue); }
+figcaption { color: var(--muted); line-height: 1.55; }
+.story-note { font-size: 16px; color: var(--ink); line-height: 1.45; text-wrap: pretty; }
+.still { display: grid; grid-template-columns: repeat(2,1fr); text-align: center; gap: 18px; margin: 24px auto 0; }
+.still div { display: grid; gap: 10px; padding: 14px; background: var(--light-blue); }
+.still strong { color: var(--blue); }
+
+/* The text column stays the same width on either side of each experiment. */
+.brief, #contents, section > :not(figure), .ledger { max-width: var(--text); margin-inline: auto; }
+.brief { padding: 44px 0 10px; }
+.brief h2 { font-size: 27px; margin-bottom: 8px; letter-spacing: -.02em; }
+#contents { gap: 8px; margin-top: 22px; border-top: 1px solid var(--rule); padding-top: 20px; }
+#contents a { text-decoration: none; }
+section { margin: 76px auto; }
+section > h2 { position: relative; font-size: 38px; letter-spacing: -.032em; margin-bottom: 24px; }
+section h2 a { position: absolute; right: calc(100% + 20px); bottom: .2em; font: 500 18px/1.35 var(--mono); letter-spacing: -.04em; text-decoration: none; }
+section > h3 { font-size: 27px; letter-spacing: -.018em; margin-block: 42px 16px; }
+section p { margin-block: 18px; text-wrap: pretty; }
+section > p code, .brief code, details p code { color: #214a74; font-size: .83em; }
+section > p.sources { color: var(--muted); font-size: 14px; line-height: 1.9; margin-top: 26px; }
+.sources a, .source-code a { text-decoration: none; }
+.sources a:hover, .source-code a:hover { text-decoration: underline; }
+.equation { font-size: 24px; text-align: center; margin-block: 26px; color: #123f74; }
+.equation sub { font-size: .6em; }
+.target { padding-block: 17px; background: #edf3f8; }
+.aside { border-left: 3px solid #b7cde2; padding: 0 0 0 22px; margin-block: 28px; }
+.aside h3 { font-size: 22px; }
+.aside p { margin-block: 9px; font-size: 18px; }
+.aside output { display: block; line-height: 1.5; color: var(--muted); font: 15px/1.5 var(--sans); margin-top: 9px; }
+.plate, .ledger { margin: 34px auto; padding: 21px 0 18px; }
+.plate { max-width: var(--fig); }
+.plate .figure-top, .ledger .figure-top { font-size: 18px; margin-bottom: 23px; }
+.plate figcaption, .ledger figcaption { margin-top: 19px; font-size: 15px; }
+.hint, .snc p, .readout { color: var(--muted); }
+.hint, .readout { margin: 14px 0; }
+.readout { display: block; min-height: 1.5em; overflow-wrap: anywhere; }
+.readout b, .readout strong { color: var(--ink); }
+.reset, .action, .matrix-pagination button { border: 1px solid #b9c6d0; padding: 7px 12px; line-height: 1.3; border-radius: 5px; font: 550 14px/1.4 var(--sans); }
+.reset { border: none; padding: 7px 3px; color: var(--blue); flex: none; }
+.reset::before { content: "↺ "; }
+.action { color: var(--blue); }
+.scale-controls, .scale-controls label, .half-controls, .lane-controls, .choices, .sign-actions, .matrix-toolbar, .matrix-pagination { display: flex; align-items: center; }
+.half-controls, .lane-controls, .choices { gap: 5px; }
+.half-controls button, .lane-controls button, .choices button {
+  min-height: 36px; padding: 6px 13px; border-radius: 5px; border: 1px solid var(--rule); white-space: nowrap; font: 500 14px/1.25 var(--sans);
+}
+:is(.half-controls, .lane-controls, .choices) [aria-pressed="true"] { border-color: var(--blue); background: var(--light-blue); color: #0f4f97; font-weight: 650; }
+.scale-controls { gap: 40px; margin-bottom: 20px; }
+.scale-controls label { flex: 1; gap: 13px; }
+.scale-controls input { min-width: 0; flex: 1; height: 32px; margin: 0; }
+.scale-controls output { display: flex; align-items: baseline; justify-content: flex-end; gap: 10px; min-width: 140px; color: var(--blue); font-size: 16px; }
+.scale-controls code { color: var(--muted); }
+.lane-controls { margin-block: 10px; }
+.lane-controls span { color: var(--muted); margin-right: 8px; }
+.lane-controls button { min-width: 42px; font-family: var(--mono); }
+.group-bracket { position: relative; display: flex; justify-content: center; align-items: center; margin: 16px 0 9px; font: 600 15px var(--mono); }
+.group-bracket::before { content: ""; position: absolute; width: 99%; top: 50%; height: 13px; border: 1.5px solid var(--blue); border-bottom: 0; }
+.group-bracket span { padding: 0 12px; color: var(--blue); background: var(--paper); z-index: 1; }
+.weights { display: grid; grid-template-columns: repeat(16,1fr); gap: 3px; text-align: center; font: 15px/46px var(--mono); }
+.weights > * { border: 1px solid var(--rule); border-radius: 3px; }
+.weights > b { background: var(--light-blue); border-color: #a4c3e9; color: var(--blue); }
+.scale-bars { display: grid; grid-template-columns: 215px 1fr 96px; gap: 18px; align-items: center; margin-top: 39px; }
+.bar-label { display: flex; justify-content: space-between; gap: 10px; }
+.track { position: relative; height: 12px; background: #e6e9ea; }
+.track::before { content: ""; position: absolute; top: -5px; left: calc(100% / 6); border-left: 1.5px dashed var(--ink); height: 22px; }
+.scale-bars .track:nth-child(2)::after { content: "448"; position: absolute; font: 12px var(--mono); left: calc(100% / 6); transform: translateX(-50%); top: -23px; }
+.track span { display: block; background: var(--blue); width: calc(100% / 6); min-width: 1px; height: 100%; }
+#raw-bar { width: 100%; }
+#raw-bar.above, html:not(.enhanced) #raw-bar { background: var(--orange); }
+.scale-bars output { font: 600 16px var(--mono); text-align: right; }
+
+/* Magnitudes and the one-bit correction. */
+.snc { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 18px; padding: 15px 0; margin-block: 25px; border-block: 1px solid var(--rule); }
+.snc p { margin: 6px 0; max-width: 40ch; }
+#zero-options { margin-block: 9px; }
+#zero-bits { display: flex; gap: 15px; align-items: center; }
+.nibble { font: 600 23px var(--mono); color: var(--blue); letter-spacing: 2px; }
+.nibble b { color: var(--purple); background: var(--lilac); }
+.nibble small { display: block; font: 15px var(--mono); margin-top: 6px; color: var(--muted); text-align: center; }
+table { width: 100%; text-align: center; border-collapse: collapse; font-size: 15px; }
+caption { color: var(--muted); text-align: left; padding: 12px 0; }
+th, td { border-bottom: 1px solid var(--rule); padding: 9px 4px; }
+th { font-weight: 600; }
+thead th { font: 600 14px var(--sans); color: var(--muted); padding: 10px 4px; }
+td small { display: block; color: var(--muted); font-size: 13px; }
+.magnitudes { table-layout: fixed; }
+.magnitudes th:nth-child(-n+2) { width: 10%; }
+.magnitudes th:nth-child(5), .magnitudes td:nth-child(5) { color: var(--blue); font-weight: 600; }
+.magnitudes tbody tr { cursor: pointer; }
+.magnitudes tbody :is(td, th) { padding: 5px 2px; }
+.magnitudes tbody tr:hover { background: #f0f6fb; }
+.magnitudes tbody tr.chosen { background: var(--light-blue); box-shadow: inset 3px 0 var(--blue); }
+.magnitudes button { color: var(--blue); font-size: inherit; padding: 5px; text-decoration: underline; text-underline-offset: 3px; }
+.miss, td.miss small { color: var(--orange); }
+.miss { background: var(--apricot); text-decoration: underline; text-underline-offset: 3px; font-weight: 650; }
+details { margin-block: 25px; font-size: 18px; border-block: 1px solid var(--rule); }
+details[open] { padding-bottom: 12px; }
+summary { color: var(--blue); font: 600 16px/1.6 var(--sans); padding: 16px 0; cursor: pointer; }
+details[open] summary { border-bottom: 1px dashed var(--rule); }
+.fields { display: inline-flex; gap: 4px; margin-left: 10px; font: 15px var(--mono); }
+.fields > * { padding: 4px 6px; background: var(--light-blue); border-radius: 3px; }
+.fields b { background: var(--apricot); color: var(--orange); text-decoration: underline; text-underline-offset: 3px; }
+#fraction-grid { display: grid; gap: 4px; grid-template-columns: repeat(8, 1fr); margin: 17px auto; }
+#fraction-grid > div { padding: 9px 0; text-align: center; border: 1px solid var(--rule); font: 14px var(--mono); }
+#fraction-grid b { display: block; font-size: 17px; margin-block: 6px; }
+#fraction-grid small { font: 12px var(--sans); }
+.formula-list { margin-block: 27px; }
+.formula-list > div { display: grid; grid-template-columns: 45% 1fr; align-items: center; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--rule); }
+.formula-list code, .identity code { color: #134e8c; font-weight: 500; font-size: 17px; }
+.formula-list span { font: 16px/1.5 var(--sans); color: var(--muted); }
+.formula-list em, .identity em { font-weight: 700; font-style: normal; }
+.identity, .source-code { background: #eff3f6; padding: 15px 19px; margin-block: 23px; }
+.identity code, .source-code code { display: block; white-space: pre-wrap; }
+.source-code code { overflow-wrap: anywhere; }
+.source-code a { display: block; text-align: right; font: 14px var(--sans); margin-top: 6px; }
+.small-table { table-layout: fixed; margin-block: 18px; }
+.small-table tr > :first-child { width: 16%; }
+.small-table thead th { font-family: var(--mono); }
+#bit-pair, .addition { display: grid; grid-template-columns: 1fr 1fr; text-align: center; font: 16px/1.6 var(--mono); }
+#bit-pair > :first-child, .addition > :first-child { border-right: 1px solid var(--rule); }
+#bit-pair em { font-style: normal; }
+.q-label { font-size: 14px; color: var(--muted); margin: 7px 0; }
+.binary-sum { display: grid; width: min(86%, 288px); grid-template-columns: repeat(8, 1fr); margin: auto; font-size: 18px; line-height: 1.78; font-weight: 600; color: var(--blue); }
+.binary-sum span { background: var(--light-blue); margin: 1px; border-radius: 2px; }
+.binary-sum .last, .carried .sum .binary-sum span:nth-child(7) { color: var(--orange); background: var(--apricot); }
+.binary-sum .insert { background: var(--soft); color: var(--muted); }
+.plus .binary-sum { position: relative; }
+.plus .binary-sum::before { content: "+"; position: absolute; right: 100%; padding-right: 4px; color: var(--ink); }
+.addition:not(:has(.carried)) .carry-arrow { height: 4px; }
+.carry-arrow { position: relative; height: 33px; width: min(86%, 288px); margin: auto; }
+.carry-arrow svg { position: absolute; right: 0; height: 100%; width: 25%; fill: none; stroke: var(--orange); stroke-width: 1.5px; }
+.carry-arrow small { font-size: 13px; color: var(--orange); }
+.sum .binary-sum { margin-top: 6px; border-top: 1px solid var(--muted); padding-top: 6px; }
+.addition .shifted { font-size: 14px; margin: 6px auto; color: var(--muted); }
+.addition b { display: block; margin-top: 8px; color: var(--blue); font-size: 20px; }
+.addition b small { font-size: 14px; }
+.addition .carried b { color: var(--orange); }
+.guess { margin-top: 23px; text-align: center; }
+.guess p { margin: 10px; }
+.guess .choices { justify-content: center; }
+.pair-title { text-align: center; font-weight: 600; margin-top: 18px; padding: 10px 0; border-top: 1px solid var(--rule); }
+.carry { display: flex; flex-direction: column; }
+.carry figcaption { text-align: center; }
+#carry-steps { order: 1; }
+
+/* A packed word, the two local tables, and the selected bytes. */
+#packing { display: grid; gap: 11px; font: 16px var(--mono); }
+#packing > div { display: grid; grid-template-columns: 150px 132px 1fr; gap: 8px; align-items: center; }
+#packing > div > span { font: 15px var(--sans); color: var(--muted); }
+#packing > div:last-child { border-top: 1px solid var(--rule); padding-top: 11px; }
+.binary-word { display: grid; gap: 6px; grid-template-columns: repeat(4,1fr); text-align: center; color: var(--blue); }
+.binary-word > span { padding: 6px 0; background: var(--light-blue); border-radius: 3px; letter-spacing: .09em; }
+.binary-word b { background: var(--lilac); color: var(--purple); }
+#packing > div:nth-child(n+3) .binary-word b { background: transparent; color: var(--muted); }
+#banks { display: grid; grid-template-columns: repeat(2, 1fr); padding-top: 14px; position: relative; }
+.bank { display: grid; grid-template-columns: repeat(4, 1fr); position: relative; margin-top: 27px; }
+.bank-header { position: absolute; width: 100%; top: -32px; text-align: center; font: 16px var(--mono); }
+.bank-header code { color: var(--muted); }
+.bank button { display: grid; margin: 0 3px; padding: 8px 0 0; gap: 2px; border: 1px solid var(--rule); border-radius: 4px; font: 15px/1.5 var(--mono); }
+.bank:first-child { box-shadow: 1px 0 var(--muted); }
+.bank button:hover { background: #f2f6fa; border-color: var(--blue); }
+.bank button > :first-child { font: 13px/1.45 var(--sans); color: var(--muted); }
+.bank button > :nth-child(2)::before { content: "× "; color: var(--muted); }
+.bank button > :nth-child(3)::before { content: "+ "; color: var(--muted); }
+.bank button b { font-size: 18px; border-top: 1px solid var(--rule); padding: 6px 0; color: var(--blue); background: #f0f4f7; }
+.bank [aria-pressed="true"] { border-color: var(--blue); background: var(--light-blue); }
+.bank [aria-pressed="true"] :nth-child(2), .bank [aria-pressed="true"] :nth-child(3) { color: var(--orange); font-weight: 700; }
+.bank [aria-pressed="true"] b { background: var(--blue); color: white; }
+#routing svg { display: block; width: 100%; height: 76px; }
+#routing path { fill: none; stroke: #95acc1; stroke-width: 1.7; }
+#routing path.current { stroke: var(--blue); stroke-width: 2.6; }
+.destinations { display: grid; grid-template-columns: repeat(4, 1fr); font: 16px/1.5 var(--mono); text-align: center; }
+.destinations > div { border-top: 2px solid #95acc1; padding-top: 7px; margin-inline: 3px; }
+.destinations :is(b, strong, span) { display: block; }
+.destinations b { font-size: 19px; }
+.destinations span, .destinations small { color: var(--muted); }
+.destinations .current { background: var(--light-blue); border-color: var(--blue); color: var(--blue); }
+.destinations strong { padding-block: 4px; }
+#signs .half-controls { float: right; }
+#bit-trace { margin-block: 25px 20px; clear: both; }
+#bit-trace .byte-pair strong { display: block; margin-top: 3px; font-weight: 600; }
+#bit-trace .boundary:nth-child(3) .byte-pair strong { color: var(--orange); }
+#bit-trace .boundary:last-child .byte-pair strong { color: var(--purple); }
+.boundary, .arc-row { display: grid; grid-template-columns: 145px 1fr; column-gap: 10px; align-items: start; }
+.bit-name { font: 600 15px/1.6 var(--sans); align-self: center; }
+.bit-name code { display: block; font-size: 14px; font-weight: 500; }
+.byte-pair { position: relative; display: grid; grid-template-columns: repeat(2,1fr); gap: 6.6666667%; text-align: center; font: 14px/1.6 var(--mono); color: var(--muted); }
+.octet { display: grid; grid-template-columns: repeat(8, 1fr); margin-top: 5px; }
+.octet span { font: 600 19px/2.1 var(--mono); color: var(--blue); background: var(--light-blue); border: 1px solid var(--paper); border-radius: 3px; }
+.octet .from-word { color: var(--orange); background: var(--apricot); border-color: #d48d56; }
+.arc-row { color: var(--orange); height: 21px; }
+.arc-row svg { width: 100%; height: 48px; position: relative; z-index: 1; }
+.original { border-block: 1px dashed #d1bbdc; margin: 20px 0; padding-block: 15px; }
+.original .bit-name, .sign-rule { color: var(--purple); }
+.sign-rule { align-self: center; font-size: 16px; }
+.sign-rule b { font-size: 23px; }
+.octet .from-sign { background: var(--lilac); color: var(--purple); border-color: #9968b9; }
+.sign-actions { justify-content: space-between; gap: 10px; }
+.sign-actions label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.sign-actions input { appearance: none; width: 42px; height: 24px; background: var(--muted); border-radius: 15px; margin: 0; }
+.sign-actions input:checked { background: var(--purple); }
+.sign-actions input::before { content: ""; display: block; margin: 3px; width: 18px; height: 18px; border-radius: 50%; background: white; }
+.sign-actions input:checked::before { transform: translateX(18px); }
+#bit-result b { color: var(--purple); }
+.shift-only #bit-result b, .shift-only #bit-trace .boundary:last-child .byte-pair strong { color: var(--orange); }
+#words { table-layout: fixed; }
+#words tr > :first-child { width: 26%; text-align: left; font: 500 15px var(--sans); }
+#words tr:nth-last-child(2) td { color: var(--blue); font-weight: 700; }
+#words td { overflow-wrap: anywhere; }
+
+/* Inputs to the warpgroup and the independent enumeration. */
+.once, .each { text-align: center; padding: 20px 7px; }
+.once { background: var(--soft); }
+.once > b, .each > b { display: block; margin-bottom: 9px; font: 600 15px var(--sans); }
+.once > div, .each p { font: 16px/1.55 var(--mono); margin: 0; }
+.once i { font-style: normal; padding: 0 .4em; color: var(--muted); }
+.once span { white-space: nowrap; }
+.down { display: block; line-height: 1.55; color: var(--blue); font-size: 22px; }
+.fragment-grid { display: grid; margin: 0 auto; max-width: 540px; grid-template-columns: 75px 1fr 1fr; gap: 6px; align-items: center; }
+.fragment-grid > b { font-size: 14px; color: var(--muted); }
+.fragment-grid div { padding: 10px 4px; border: 1px solid #acc2d7; border-radius: 3px; font: 15px/1.5 var(--mono); }
+.fragment-grid div:nth-child(3n - 1) { color: var(--blue); background: var(--light-blue); }
+.fragment-grid code { display: block; font: 600 16px/1.4 var(--mono); }
+.mma { width: fit-content; border-top: 2px solid var(--blue); padding: 10px 12px 0; margin: auto; }
+.mma b { font: 650 18px var(--mono); color: var(--blue); }
+.mma span { display: block; margin-top: 3px; }
+.tag { color: var(--muted); white-space: nowrap; }
+.matrix-toolbar { justify-content: space-between; }
+#total { color: var(--blue); font-size: 17px; font-weight: 600; }
+.matrix-pagination { justify-content: center; gap: 15px; margin: 18px 0 5px; }
+.matrix-pagination button { font-size: 18px; padding: 6px 11px; }
+.matrix-pagination select { background: transparent; font: 15px var(--mono); border: 1px solid var(--rule); padding: 6px 4px; border-radius: 4px; margin-left: 6px; }
+#scale-grid table { table-layout: fixed; border-collapse: separate; border-spacing: 3px; }
+#scale-grid th { font: 500 15px var(--mono); }
+#scale-grid td, #scale-grid th { padding: 0; border: none; }
+#scale-grid tr > :first-child { width: 12%; }
+#scale-grid a { display: block; font: 500 15px/39px var(--mono); border-radius: 3px; }
+#scale-grid a:not(.miss) { background: #e9f1fa; text-decoration: none; }
+#scale-grid a:is(:focus-visible,:hover) { background: var(--blue); color: white; outline-offset: 1px; }
+#preview { font: 14px/1.6 var(--mono); }
+footer { margin-top: 60px; border-top: 1px solid var(--rule); padding: 23px 0 45px; color: var(--muted); }
+footer div { gap: 24px; }
+
+@media (max-width: 1070px) {
+  .desktop-links small { display: none; }
+  .masthead { font-size: 13px; }
+}
+@media (max-width: 930px) {
+  :root { --page: calc(100% - 56px); }
+  .desktop-links { display: none; }
+  .brand { margin-right: auto; }
+  .compact-links { display: inline; margin-left: 24px; }
+  #contents { display: grid; }
+  section h2 a { position: static; font-size: 19px; margin-right: 15px; }
+  #packing > div { grid-template-columns: 140px 114px 1fr; }
+  .binary-word > span { letter-spacing: .02em; }
+  .weights { font-size: 14px; }
+}
+@media (max-width: 830px) {
+  .intro { max-width: 670px; margin-inline: auto; }
+  #word-story { width: min(100%, 465px); margin-inline: auto; }
+  #small-half { display: flex; justify-content: center; margin-top: 15px; }
+  .player { flex-direction: column; gap: 10px; }
+  .story-note { text-align: center; min-height: 2.9em; }
+  .plate .figure-top, .ledger .figure-top { font-size: 16px; }
+  #packing > div { grid-template-columns: 1fr 1fr; }
+  #packing > div > code { justify-self: end; }
+  .binary-word { grid-column: 1 / -1; }
+  .weights { grid-template-columns: repeat(8,1fr); font-size: 16px; line-height: 2.45; }
+  .formula-list > div { grid-template-columns: 1fr; gap: 3px; }
+  .boundary { grid-template-columns: 100%; }
+  .bit-name { display: flex; align-items: center; justify-content: space-between; }
+  .arc-row { display: block; }
+  .arc-row svg { height: 72px; }
+  .scale-bars { grid-template-columns: 158px 1fr 96px; }
+  .bar-label { display: grid; gap: 0; }
+}
+@media (max-width: 640px) {
+  :root { --page: calc(100% - 36px); }
+  body { font-size: 18px; line-height: 1.56; }
+  .masthead { padding: 13px 0; }
+  .brand { font-size: 19px; gap: 5px; }
+  .brand svg { width: 26px; }
+  .source-link { display: none; }
+  .compact-links { font-size: 14px; }
+  .intro { padding-block: 20px 14px; }
+  h1 { font-size: clamp(26px, 6.92vw, 37px); line-height: 1.1; letter-spacing: -.036em; }
+  .subtitle { font-size: 20px; line-height: 1.23; margin-top: 8px; text-wrap: balance; }
+  .lede { font-size: 17px; margin-top: 13px; line-height: 1.4; }
+  .hero { padding-block: 12px; }
+  .hero .figure-top { flex-wrap: wrap; justify-content: space-between; gap: 9px; font-size: 14px; }
+  .number { font-size: 11px; margin-right: 8px; }
+  #small-half { margin-top: 10px; }
+  #small-half button { flex: 1; }
+  #word-story { margin-block: 4px; }
+  #word-story .sel, #word-story .restored text, #word-story .fp8 .byte-code { font-size: 16px; }
+  .steps button { flex-direction: column; padding: 6px 0 2px; gap: 4px; font-size: 13px; }
+  .steps span { width: 23px; height: 23px; line-height: 21px; }
+  .timeline { margin-bottom: 2px; height: 23px; }
+  .timeline::-webkit-slider-thumb { width: 16px; height: 16px; }
+  .transport { gap: 9px; }
+  .transport button { height: 40px; min-width: 42px; }
+  .transport .play { min-width: 95px; }
+  .story-note { font-size: 14px; min-height: 4.35em; }
+  .player { gap: 10px; }
+  .still { grid-template-columns: 1fr; }
+  .brief { padding-top: 29px; }
+  section { margin-block: 54px; }
+  section > h2 { font-size: 30px; margin-bottom: 20px; }
+  section h2 a { display: block; font-size: 15px; margin: 0 0 6px; }
+  section > h3 { font-size: 24px; }
+  section p { margin-block: 15px; }
+  .equation { font-size: 20px; }
+  .aside { padding-left: 15px; }
+  .aside p, details { font-size: 17px; }
+  summary { font-size: 15px; }
+  .source-code, .identity { padding: 13px 8px; }
+  .source-code code, .identity code { font-size: clamp(12px, 3.48vw, 16px); }
+  .source-code a { font-size: 13px; }
+  .plate, .ledger { margin-block: 26px; padding-block: 16px; }
+  .plate .figure-top, .ledger .figure-top { font-size: 16px; margin-bottom: 15px; gap: 8px; }
+  .plate .number { display: block; margin: 0 0 5px; }
+  .reset { font-size: 13px; padding-inline: 0; }
+  .scale-controls { display: grid; grid-template-columns: 100%; gap: 8px; margin-bottom: 15px; }
+  .scale-controls label { gap: 8px; }
+  .scale-controls output { min-width: 117px; font-size: 14px; gap: 6px; }
+  .scale-controls .half-controls button { flex: 1; }
+  .lane-controls, .half-controls, .choices { flex-wrap: wrap; }
+  .lane-controls button, .half-controls button, .choices button { min-height: 40px; font-size: 14px; padding: 6px 10px; }
+  .weights { font-size: 14px; }
+  .scale-bars { grid-template-columns: 1fr auto; gap: 6px 8px; margin-top: 22px; }
+  .bar-label { display: block; grid-column: 1; }
+  .bar-label code { margin-left: 6px; }
+  .scale-bars .track { grid-column: 1 / -1; margin-bottom: 12px; }
+  .scale-bars output { grid-column: 2; grid-row: 1; }
+  .scale-bars output:last-child { grid-row: 3; }
+  .scale-bars .track:nth-child(2)::after { display: none; }
+  .snc { align-items: center; justify-content: center; text-align: center; gap: 12px; }
+  .snc .choices { justify-content: center; }
+  .snc #zero-bits { gap: 26px; }
+  .magnitudes { font-size: 14px; }
+  .magnitudes td span { display: none; }
+  .magnitudes td small { color: inherit; font-size: 12px; }
+  .magnitudes th:nth-child(-n+2) { width: 12%; }
+  .magnitudes th:nth-child(2) { width: 14%; }
+  .magnitudes thead th { padding-inline: 0; font-size: 12px; }
+  #compare-choices button, #apply-opening { padding-inline: 7px; font-size: 13px; }
+  .magnitudes th, table th { font-size: 13px; }
+  .magnitudes button { padding: 5px 1px; }
+  .magnitudes tbody tr { height: 42px; }
+  .fields { display: flex; width: fit-content; margin: 10px 0 0 18px; }
+  #fraction-grid { grid-template-columns: repeat(4,1fr); }
+  .small-table { font-size: 13px; }
+  .small-table td, .small-table th { padding: 5px 0; font-size: 12px; }
+  .binary-sum { width: 91%; font-size: 14px; line-height: 2.1; }
+  .carry-arrow { width: 91%; }
+  .carry-arrow small { font-size: 11px; }
+  .addition, #bit-pair { font-size: 14px; }
+  .plus .binary-sum::before { padding-right: 0; }
+  .binary-word { font-size: clamp(11px, 3.55vw, 16px); gap: 3px; }
+  .bank { margin-top: 47px; }
+  .bank-header { top: -49px; }
+  .bank-header code { display: block; font-size: 13px; }
+  .bank button { margin-inline: 1px; font-size: 13px; }
+  .bank button > :first-child { font-size: 11px; }
+  .bank button b { font-size: 16px; }
+  #routing svg { height: 56px; }
+  .destinations { font-size: 13px; }
+  .destinations > div { margin: 0 1px; }
+  .destinations strong { font-size: clamp(10px, 2.95vw, 14px); overflow-wrap: anywhere; }
+  #signs .half-controls { float: none; }
+  #signs .half-controls button { flex: 1; }
+  .octet span { font-size: 15px; }
+  .byte-pair { font-size: 13px; }
+  .arc-row svg { height: 71px; }
+  .sign-actions { flex-wrap: wrap; }
+  .sign-actions label { gap: 6px; font-size: 14px; }
+  .sign-actions button { font-size: 13px; }
+  .sign-rule { font-size: 14px; }
+  #words { font-size: clamp(11px, 3.3vw, 14px); }
+  #words tr > :first-child { font-size: 13px; }
+  .once > div, .each p { font-size: 14px; }
+  .fragment-grid { grid-template-columns: 54px 1fr 1fr; gap: 4px; }
+  .fragment-grid div, .fragment-grid > b, .fragment-grid code { font-size: 13px; }
+  .matrix-toolbar { flex-wrap: wrap; gap: 10px; }
+  #total { font-size: 16px; }
+  #scale-grid table { border-spacing: 2px; }
+  #scale-grid tr > :first-child { width: 13%; }
+  #scale-grid a, #scale-grid th { font-size: 13px; }
+  #scale-grid a { line-height: 42px; }
+  #preview { font-size: 13px; }
+  .matrix-pagination { gap: 9px; }
+  .matrix-pagination select { font-size: 13px; margin-left: 2px; }
+  footer { flex-direction: column; align-items: start; gap: 13px; font-size: 14px; }
+}
+@media (max-width: 370px) {
+  :root { --page: calc(100% - 26px); }
+  .figure-top strong { font-size: 13px; }
+  #scale-grid a, #scale-grid th, #words tr > :first-child { font-size: 11px; }
+  .half-controls button, .choices button, .lane-controls button { font-size: 13px; padding-inline: 7px; }
+  .lane-controls button { min-width: 35px; }
+  .sign-actions { gap: 8px; }
+  .bank button { font-size: 12px; }
+  .formula-list code { font-size: 15px; }
+  .magnitudes td small, .magnitudes thead th { font-size: 11px; }
+  #compare-choices button, #apply-opening { padding-inline: 5px; font-size: 12px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  #word-story :is(.slots,.to-q,.picked,.to-byte,.wire,.restored,.low-bit,.fp4 rect,.used rect) { transition: opacity .35s, fill .35s, stroke .35s; }
+  .sign-actions input::before { transition: transform .15s; }
+}
+@media print {
+  body { font-size: 12pt; color: black; background: white; }
+  .desktop-links, #contents, .transport, .timeline, .steps, button.reset, #try-again, .guess, .compact-links { display: none; }
+  main, footer, .masthead { width: 100%; }
+  section { margin-block: 28px; }
+  section h2 a { position: static; margin-right: 12px; }
+  h2, h3 { break-after: avoid; }
+  figure, table, pre, .source-code, .identity, .formula-list { break-inside: avoid; }
+  a { color: inherit; }
+}
+</style>
+  <script type="module">
+// All arrays start at byte 0. A word is always an unsigned 32-bit integer.
+const magnitudes = [0, 0.5, 1, 1.5, 2, 3, 4, 6];
+const bySlot = [1, 0, 2, 3, 4, 5, 6, 7]; // SNC is its own inverse.
+const multipliers = [0x01010001, 0x01010101];
+const addends = [0x19100000, 0x39302920];
+
+/** @typedef {{raw:number, codes:number[]}} Group */
+/** @returns {Group[]} Four E2M1 nibbles from each of two groups of sixteen. */
+function example() {
+  return [{raw: 0x7E, codes: [0xA, 3, 4, 0xF]}, {raw: 0x38, codes: [0, 1, 5, 6]}];
+}
+
+/** @param {number} word @param {number} index @returns {number} */
+function byte(word, index) {
+  return (word >>> (8 * index)) & 255;
+}
+
+/** @param {number} code @returns {number} */
+function recode(code) {
+  const magnitude = code & 7;
+  return magnitude === 0 ? 1 : (code & 8) | bySlot[magnitude];
+}
+
+// One tick is 2^-9. This is the complete finite, nonnegative E4M3FN lattice.
+const ticks = Array.from({length: 127}, (unused, code) => {
+  const exponent = code >>> 3;
+  return exponent === 0 ? code : (8 + (code & 7)) * 2 ** (exponent - 1);
+});
+
+/** @param {number} code @returns {number} */
+function decode(code) {
+  return (code & 128 ? -1 : 1) * ticks[code & 127] / 512;
+}
+
+/** Nearest E4M3 byte to a rational number of ticks, including ties to even.
+ * @param {number} numerator @param {number} denominator @returns {number} */
+function nearest(numerator, denominator) {
+  let best = 0;
+  let distance = numerator;
+  for (let code = 1; code < ticks.length; code++) {
+    const gap = Math.abs(denominator * ticks[code] - numerator);
+    if (gap > distance) return best;
+    best = gap < distance || code % 2 === 0 ? code : best;
+    distance = gap;
+  }
+  return best;
+}
+
+/** Independent of the integer bridge, its constants and the SNC mapping.
+ * @param {number} raw @param {number} magnitude @returns {number} */
+function reference(raw, magnitude) {
+  return nearest(ticks[raw] * (2 * magnitude), 12);
+}
+
+/** @typedef {{raw:number, s:number, q:number, d:number, Q:number, registers:number[], table:number[], fpma:number[]}} Scale */
+/** @param {number} input @param {boolean} [clamp] @returns {Scale} */
+function prepareScale(input, clamp = false) {
+  if (input > 0x7E && !clamp) throw new RangeError("Weight scale exceeds 0x7E");
+  const raw = input < 0x1C ? 0 : Math.min(input, 0x7E);
+  const s = Math.max(0, raw - 0x1C);
+  const d = Number(raw !== 0 && [0, 1, 2, 6, 7].includes(raw & 7));
+  const q = Math.max(0, s - d);
+  const Q = 2 * q + d;
+  const registers = multipliers.map((factor, bank) => (Math.imul(Q, factor) + addends[bank]) >>> 0);
+  const approx = [(Math.imul(s, multipliers[0]) + 0x0C080000) >>> 0,
+                  (Math.imul(s, multipliers[1]) + 0x1C181410) >>> 0];
+  const table = bySlot.map((code, slot) => byte(registers[slot >>> 2], slot % 4));
+  const fpma = bySlot.map((code, slot) => byte(approx[slot >>> 2], slot % 4));
+  return {raw, s, q, d, Q, registers, table, fpma};
+}
+
+/** @typedef {{code:number, slot:number, base:number, snc:number, addend:number, sum:number, exact:number, target:number}} MagnitudeStep */
+/** The first two trials illustrate the exact path with parts removed. Both use q, not the fpma base s.
+ * @param {Scale} scale @returns {MagnitudeStep[]} */
+function magnitudeSteps(scale) {
+  return magnitudes.map((value, code) => {
+    const slot = recode(code);
+    const base = scale.q + (code << 2);
+    const snc = slot === 1 ? 0 : scale.q + (slot << 2);
+    const addend = byte(addends[slot >>> 2], slot % 4);
+    const sum = scale.table[slot];
+    return {code, slot, base, snc, addend, sum, exact: sum >>> 1, target: reference(scale.raw, value)};
+  });
+}
+
+/** @typedef {Scale & {selectors:number[], signBits:number, signMask:number, positive:number, shifted:number, final:number, values:number[]}} Half */
+/** @typedef {{interleaved:number, packed:number, masked:number, halves:Half[]}} Trace */
+/** @param {Group[]} groups @param {boolean} [clamp] @returns {Trace} */
+function traceWord(groups, clamp = false) {
+  const scales = groups.map(group => prepareScale(group.raw, clamp));
+  // After the gather, low_i and high_i share byte i. Compact only their magnitudes.
+  let interleaved = 0;
+  let selectors = 0;
+  for (const [half, group] of groups.entries()) {
+    for (const [lane, code] of group.codes.entries()) {
+      const snc = recode(scales[half].raw === 0 ? 0 : code);
+      interleaved = (interleaved | (snc << (8 * lane + 4 * half))) >>> 0;
+      selectors = (selectors | ((snc & 7) << (16 * half + 4 * lane))) >>> 0;
+    }
+  }
+  const packed = ((interleaved & 0x88888888) | selectors) >>> 0;
+  const masked = (packed & 0x77777777) >>> 0;
+  const halves = scales.map((scale, half) => {
+    const control = masked >>> (16 * half);
+    const selectors = [0, 1, 2, 3].map(lane => (control >>> (4 * lane)) & 15);
+    const signBits = half === 0 ? (packed << 4) >>> 0 : packed;
+    const signMask = (signBits & 0x80808080) >>> 0;
+    const positive = selectors.reduce((word, slot, lane) => (word | (scale.table[slot] << (8 * lane))) >>> 0, 0);
+    const shifted = positive >>> 1;
+    const final = (signMask | (shifted & 0x7F7F7F7F)) >>> 0;
+    const values = selectors.map((slot, lane) => decode(byte(final, lane)));
+    return {...scale, selectors, signBits, signMask, positive, shifted, final, values};
+  });
+  return {interleaved, packed, masked, halves};
+}
+
+
+/** @param {number} value @param {number} [width] @returns {string} */
+function hex(value, width = 2) {
+  return value.toString(16).toUpperCase().padStart(width, "0");
+}
+
+/** @param {number} value @returns {string} */
+function decimal(value) {
+  return Object.is(value, -0) ? "−0" : String(value).replace("-", "−");
+}
+
+/** @param {string} id @returns {HTMLElement} */
+function element(id) {
+  return /** @type {HTMLElement} */ (document.getElementById(id));
+}
+
+
+const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+const narrow = matchMedia("(max-width: 830px)");
+
+/** @typedef {{pause:()=>void, refresh:()=>void}} Player */
+/** @param {string} prefix @param {boolean} autoplay @param {(stage:number)=>string} showFrame @returns {Player} */
+function createPlayer(prefix, autoplay, showFrame) {
+  const figure = element(prefix + "trace");
+  const svg = /** @type {SVGSVGElement} */ (document.querySelector("#" + prefix + "story"));
+  const area = figure.getElementsByClassName("transport-area")[0];
+  area.innerHTML = `<input class="timeline" id="${prefix}timeline" type="range" min="0" max="14000" step="100" value="0" aria-label="${autoplay ? "Scrub the arithmetic" : "Scrub the register trace"}">
+      <div class="player">
+        <div class="transport">
+          <button id="${prefix}back" aria-label="Previous step" title="Previous step"><svg viewBox="0 0 20 20"><path d="M13 4l-6 6 6 6"/></svg></button>
+          <button class="play" id="${prefix}play">Play</button>
+          <button id="${prefix}forward" aria-label="Next step" title="Next step"><svg viewBox="0 0 20 20"><path d="M7 4l6 6-6 6"/></svg></button>
+          <button id="${prefix}replay" aria-label="Replay from the beginning" title="Replay from the beginning"><svg viewBox="0 0 20 20"><path d="M4 8a6.5 6.5 0 1 1 0 5M4 3v5h5"/></svg></button>
+        </div>
+        <p class="story-note" id="${prefix}story-note" aria-live="polite"></p>
+      </div>`;
+  const timeline = /** @type {HTMLInputElement} */ (element(prefix + "timeline"));
+  const play = element(prefix + "play");
+  const back = element(prefix + "back");
+  const forward = element(prefix + "forward");
+  const note = element(prefix + "story-note");
+  const steps = Array.from(figure.querySelectorAll(".steps button"));
+  const duration = Number(timeline.max);
+  const interval = duration / steps.length;
+  let position = reduced.matches || !autoplay ? duration : 0;
+  let playing = autoplay && !reduced.matches;
+  let inView = false;
+  let request = 0;
+  let previousTime = 0;
+  let stage = -1;
+
+  /** @returns {void} */
+  function paint() {
+    const current = Math.min(steps.length - 1, Math.floor(position / interval));
+    const progress = position / interval - current;
+    timeline.value = String(position);
+    timeline.style.setProperty("--progress", (position / duration * 100) + "%");
+    svg.style.setProperty("--left", String(reduced.matches ? 0 : Math.max(0, 1 - 1.75 * progress)));
+    if (current === stage) return;
+    stage = current;
+    svg.setAttribute("data-stage", String(stage));
+    note.textContent = showFrame(stage);
+    timeline.setAttribute("aria-valuetext", `Step ${stage + 1}, ${steps[stage].textContent.slice(1)}`);
+    steps.forEach((button, index) => {
+      button.setAttribute("aria-current", index === stage ? "step" : "false");
+      button.classList.toggle("done", index < stage);
+    });
+    back.toggleAttribute("disabled", stage === 0);
+    forward.toggleAttribute("disabled", stage === steps.length - 1);
+  }
+
+  /** @param {number} now @returns {void} */
+  function tick(now) {
+    position = Math.min(duration, position + (previousTime ? now - previousTime : 0));
+    previousTime = now;
+    paint();
+    if (position === duration) return setPlayback(false);
+    request = requestAnimationFrame(tick);
+  }
+
+  /** @param {boolean} enabled @returns {void} */
+  function setPlayback(enabled) {
+    playing = enabled;
+    cancelAnimationFrame(request);
+    previousTime = 0;
+    play.textContent = playing ? "Pause" : position === duration ? "Replay" : "Play";
+    play.classList.toggle("playing", playing);
+    if (!playing || !inView || document.hidden) return;
+    request = requestAnimationFrame(tick);
+  }
+
+  /** @param {number} index @returns {void} */
+  function chooseStage(index) {
+    position = index === steps.length - 1 ? duration : (index + 0.75) * interval;
+    setPlayback(false);
+    paint();
+  }
+
+  steps.forEach((button, index) => button.addEventListener("click", () => chooseStage(index)));
+  back.addEventListener("click", () => chooseStage(stage - 1));
+  forward.addEventListener("click", () => chooseStage(stage + 1));
+  timeline.addEventListener("input", () => {
+    position = timeline.valueAsNumber;
+    setPlayback(false);
+    paint();
+  });
+  play.addEventListener("click", () => {
+    position = position === duration ? 0 : position;
+    setPlayback(!playing);
+    paint();
+  });
+  element(prefix + "replay").addEventListener("click", () => {
+    position = 0;
+    setPlayback(true);
+    paint();
+  });
+  const visibility = new IntersectionObserver(([entry]) => {
+    inView = entry.intersectionRatio >= 0.18;
+    setPlayback(playing);
+  }, {threshold: [0, 0.18]});
+  visibility.observe(figure);
+  document.addEventListener("visibilitychange", () => setPlayback(playing));
+  reduced.addEventListener("change", () => chooseStage(steps.length - 1));
+  setPlayback(playing);
+  return {
+    pause: () => setPlayback(false),
+    refresh: () => { stage = -1; paint(); }
+  };
+}
+
+const proof = /** @type {SVGSVGElement} */ (document.querySelector("#story"));
+const groupScale = /** @type {HTMLSelectElement} */ (element("proof-scale"));
+const opening = {raw: 0x59, code: 5}; // Scale 18 and E2M1 weight 3.
+
+/** The tick marks keep corresponding bit positions aligned during the add.
+ * @param {number} center @param {number} top @param {number} code @param {number} width
+ * @param {number} [highlight] @param {string} [tone] @returns {string} */
+function tape(center, top, code, width, highlight = 0, tone = "carry") {
+  const pitch = narrow.matches ? 14.5 : 26;
+  const height = narrow.matches ? 27 : 32;
+  return Array.from(code.toString(2).padStart(width, "0"), (bit, index) => {
+    const x = center + (index - (width - 1) / 2) * pitch;
+    const emphasis = highlight & (1 << (width - index - 1)) ? tone : "";
+    return `<g class="digit ${emphasis}"><rect x="${x - pitch / 2 + 1}" y="${top}" width="${pitch - 2}" height="${height}" rx="3"/>
+      <text x="${x}" y="${top + height / 2 + (narrow.matches ? 5.5 : 6)}">${bit}</text></g>`;
+  }).join("");
+}
+
+/** @param {number} stage @returns {string} */
+function arithmeticFrame(stage) {
+  const compact = narrow.matches;
+  const width = compact ? 426 : 1080;
+  const center = width / 2;
+  const left = compact ? 64 : 158;
+  const right = width - left;
+  const plus = (left + center) / 2;
+  const equals = width - plus;
+  const chosenCode = opening.code;
+  const scale = prepareScale(opening.raw);
+  const sigma = decode(scale.raw);
+  const factor = sigma / 6;
+  const entries = magnitudeSteps(scale);
+  const entry = entries[chosenCode];
+  const weight = magnitudes[chosenCode];
+  const target = decode(entry.target);
+  element("apply-opening").textContent = `Load ${weight} × ${factor}`;
+  const bit = scale.d;
+  const parity = entry.addend & 1;
+  const carry = bit & parity;
+  const zero = chosenCode === 0;
+  const column = /** @type {const} */ (["target", "base", "snc", "exact", "exact"])[stage];
+  const matches = /** @type {const} */ (["base", "snc", "exact"]).map((step, index) => {
+    const count = entries.filter(item => item[step] === item.target).length;
+    const name = ["Base", "SNC", "Carry"][index];
+    const active = stage === index + 1 || (stage === 4 && index === 2);
+    return `<span class="${active ? "now" : ""}">${name} <b>${count}/8</b></span>`;
+  });
+  element("proof-score").innerHTML = stage === 0 ? "FP8 reference values" : matches.slice(0, stage).join(" → ");
+  const captions = [
+    `With scale ${sigma}, the FP8 factor is ${sigma} ÷ 6 = ${factor} and the product is ${weight} × ${factor} = ${target}.`,
+    `The code sum ${chosenCode << 2} + ${scale.q} = ${entry.base} decodes as ${decode(entry.base)}${entry.base === entry.target ? ", the right value for this weight" : " instead of " + target}.`,
+    `SNC gives zero its own marker and moves 0.5 to code 000, so their FP8 values become 0 and ${decode(entries[1].snc)}.`,
+    zero ? "The zero marker bypasses the scale addition and always produces byte 0x00." :
+      carry ? `The two low bits add to 10₂, so a carry raises 0x${hex(entry.snc)} (${decode(entry.snc)}) to 0x${hex(entry.exact)} (${target}).` :
+      `The low bits add to ${bit + parity}, so no carry changes the already correct byte 0x${hex(entry.exact)}.`,
+    zero ? "The zero marker supplies a literal zero to WGMMA, regardless of the group scale." :
+      `Shift ${entry.sum} right by one to get ${entry.exact}, the FP8 byte 0x${hex(entry.exact)} that WGMMA reads as ${target}.`
+  ];
+  proof.setAttribute("viewBox", `0 0 ${width} 234`);
+  proof.setAttribute("aria-label", `FP4 weight ${weight} times the normalized factor ${factor} equals FP8 value ${target}. ${captions[stage]}`);
+
+  const positions = [left, center, right];
+  const codes = [chosenCode, reference(scale.raw, 1), entry.target];
+  const titles = compact ? ["FP4 weight", `FP8 · ${sigma} ÷ 6`, stage === 4 ? "FP8 result" : "FP8 target"] :
+    ["FP4 weight · E2M1", `FP8 factor · ${sigma} ÷ 6`, stage === 4 ? "FP8 for WGMMA" : "FP8 target · E4M3"];
+  const values = [weight, factor, target];
+  let drawing = positions.map((x, index) => `
+    <text x="${x}" y="21" class="proof-title">${titles[index]}</text>
+    <text x="${x}" y="61" class="proof-value">${values[index]}</text>
+    ${tape(x, 73, codes[index], index ? 8 : 4, index === 2 && carry && stage >= 3 ? 1 : 0)}`).join("");
+  drawing += `<text class="proof-op" x="${plus}" y="59">×</text><text class="proof-op" x="${equals}" y="59">=</text>
+    <path class="proof-rule" d="M0 117H${width}"/>`;
+
+  if (stage === 2) {
+    const starts = [width / 4, 3 * width / 4];
+    const end = compact ? 27 : 40;
+    const halfPitch = compact ? 55 : 82;
+    drawing += `<path class="proof-rule" d="M${center} 132v95"/>`;
+    drawing += starts.map((mid, index) => {
+      const item = entries[index];
+      return `<text x="${mid}" y="144" class="proof-title recode">${index === 0 ? "Zero marker" : "Subnormal 0.5"}</text>
+        ${tape(mid - halfPitch, 155, item.code, 3)}${tape(mid + halfPitch, 155, item.slot, 3, 7, "snc")}
+        <path class="proof-flow snc-flow" pathLength="1" d="M${mid - end} 170H${mid + end}m-7-6 7 6-7 6"/>
+        <text x="${mid}" y="218" class="proof-detail">${decode(item.base)} → <tspan class="recode">${decode(item.snc)}</tspan></text>`;
+    }).join("");
+  } else {
+    const rawFactor = codes[1];
+    const offset = chosenCode << 2;
+    const corrected = stage >= 3;
+    const first = corrected ? entry.addend : offset;
+    const second = corrected ? (zero ? 0 : scale.Q) : scale.q;
+    const sum = corrected ? entry.sum : entry.base;
+    const lower = [first, second, sum];
+    const weightTerm = zero ? "Zero marker" : `2 × ${entry.addend >>> 1} + ${parity}`;
+    const scaleTerm = zero ? "Scale masked" : `2 × ${scale.q} + ${bit}`;
+    const guides = [
+      ["Full product", "Divide by six", "FP8 byte"],
+      [`${chosenCode} << 2`, `${rawFactor} − 8`, "Base result"],
+      [],
+      [weightTerm, scaleTerm, carry ? "Carry +1" : "No carry"],
+      [weightTerm, scaleTerm, `${sum} >> 1`]
+    ][stage];
+    const descriptions = [
+      [`${weight} × ${sigma}`, `${weight * sigma} ÷ 6`, `0x${hex(entry.target)}`],
+      [String(first), String(second), `${entry.base} → ${decode(entry.base)}`],
+      [],
+      [String(first), String(second), `${decode(entry.snc)} → ${target}`],
+      [String(first), String(second), `0x${hex(entry.exact)} → ${target}`]
+    ][stage];
+    drawing += positions.map((x, index) => {
+      const flag = corrected ? (index < 2 ? 1 : carry ? 2 : 0) : 0;
+      const emphasis = index === 2 && stage === 1 && entry.base !== entry.target ? "wrong" : index === 2 ? "answer" : "";
+      const focus = stage === 0 ? `<text x="${x}" y="180" class="proof-detail">${descriptions[index]}</text>`
+        : tape(x, 154, lower[index], 8, flag);
+      const line = stage === 0 ? [String(weight * sigma), String(target), `Value ${target}`][index] : descriptions[index];
+      return `<text x="${x}" y="142" class="proof-title">${guides[index]}</text>${focus}
+        <text x="${x}" y="216" class="proof-detail ${emphasis}">${line}</text>`;
+    }).join("");
+    drawing += stage === 0 ?
+      [plus, equals].map(x => `<path class="proof-flow" pathLength="1" d="M${x - 18} 171h36m-7-6 7 6-7 6"/>`).join("") :
+      `<text class="proof-op" x="${plus}" y="178">+</text><text class="proof-op" x="${equals}" y="178">=</text>`;
+  }
+  // In the carry view both low bits feed bit 1 of the sum. The final shift retains it.
+  const pitch = compact ? 14.5 : 26;
+  const start = left + 3.5 * pitch;
+  const flag = center + 3.5 * pitch;
+  const kept = right + 2.5 * pitch;
+  const bottom = compact ? 181 : 186;
+  if (stage === 1) {
+    const span = compact ? 42 : 64;
+    drawing += [left, center].map(x =>
+      `<path class="proof-flow" pathLength="1" d="M${x - span} 106v43m-4-5 4 5 4-5"/>`).join("");
+  } else if (stage === 3) {
+    const accent = carry ? "carry-flow" : "";
+    const destination = carry ? kept : right + 3.5 * pitch;
+    drawing += `<path class="proof-flow ${accent}" pathLength="1" d="M${start} ${bottom}v9H${destination}v-8m-5 5 5-5 5 5"/>
+      <path class="proof-flow ${accent}" pathLength="1" d="M${flag} ${bottom}v9"/>`;
+  } else if (stage === 4) {
+    const end = right + 3.5 * pitch;
+    drawing += `<path class="proof-flow ${carry ? "carry-flow" : ""}" pathLength="1" d="M${kept} 154C${kept} 136 ${end} 133 ${end} 106m-5 6 5-6 5 6"/>`;
+  } else {
+    drawing += `<path class="proof-rule" d="M0 231H${width}"/>`;
+  }
+  proof.innerHTML = drawing;
+
+  element("proof-grid").querySelectorAll("button").forEach((button, index) => {
+    const item = entries[index];
+    const result = decode(item[column]);
+    button.setAttribute("aria-pressed", String(index === chosenCode));
+    button.setAttribute("aria-label", `FP4 ${magnitudes[index]}, result ${result}, target ${decode(item.target)}`);
+    button.classList.toggle("mismatch", item[column] !== item.target);
+    button.classList.toggle("recoded", stage === 2 && item.base !== item.snc);
+    button.classList.toggle("rounded", stage === 3 && item.snc !== item.exact);
+    button.getElementsByTagName("b")[0].textContent = String(result);
+  });
+  return captions[stage];
+}
+
+element("proof-grid").innerHTML = '<div><span>FP4</span><b>FP8</b></div>' +
+  magnitudes.map(weight => `<button><span>${weight}</span><b></b></button>`).join("");
+const arithmeticPlayer = createPlayer("", true, arithmeticFrame);
+element("proof-grid").querySelectorAll("button").forEach((button, index) => button.addEventListener("click", () => {
+  opening.code = index;
+  arithmeticPlayer.pause();
+  arithmeticPlayer.refresh();
+}));
+groupScale.addEventListener("change", () => {
+  opening.raw = Number(groupScale.value);
+  arithmeticPlayer.pause();
+  arithmeticPlayer.refresh();
+});
+element("proof-reset").addEventListener("click", () => {
+  opening.code = 5;
+  opening.raw = 0x59;
+  groupScale.value = String(opening.raw);
+  arithmeticPlayer.pause();
+  arithmeticPlayer.refresh();
+});
+narrow.addEventListener("change", arithmeticPlayer.refresh);
+arithmeticPlayer.refresh();
+
+const story = /** @type {SVGSVGElement} */ (document.querySelector("#word-story"));
+/** @type {string[]} */
+let registerCaptions = [];
+const registerPlayer = createPlayer("word-", false, index => registerCaptions[index]);
+
+/** Paint all positions once, then reveal individual connections as the reader scrubs.
+ * @param {import("./bridge.mjs").Trace} trace @param {number} focus @param {number} lane @returns {void} */
+function drawStory(trace, focus, lane) {
+  const compact = narrow.matches;
+  const width = compact ? 442 : 1080;
+  story.setAttribute("viewBox", `0 0 ${width} 326`);
+  story.setAttribute("aria-label", trace.halves.map((half, index) =>
+    `${index === 0 ? "K-low" : "K-high"} uses selectors ${half.selectors.join(", ")} at scale ${decode(half.raw)} for FP8 results ${half.values.join(", ")}.`).join(" "));
+  element("hero-packed").textContent = "0x" + hex(trace.packed, 8);
+  const both = trace.halves;
+  const selected = both[focus];
+  const side = focus ? "K-high" : "K-low";
+  const donor = lane === 3 ? "a logical shift inserts 0" : `byte ${lane + 1} shifts a ${byte(selected.positive, lane + 1) & 1}`;
+  const endByte = byte(selected.final, lane);
+  registerCaptions = [
+    `Clearing the sign bits leaves 0x${hex(trace.masked, 8)}, four selectors for each scale.`,
+    `For ${side}, Q = 0x${hex(selected.Q)} builds the eight hex bytes shown here in two registers.`,
+    `For ${side}, one PRMT picks slots ${selected.selectors.join(", ")} to form 0x${hex(selected.positive, 8)}.`,
+    `In ${side}, ${donor} into byte ${lane}’s sign position before the original sign yields 0x${hex(endByte)} (${decode(endByte) > 0 ? "+" : ""}${decimal(decode(endByte))}).`,
+    `The two FP8 words, 0x${hex(both[0].final, 8)} and 0x${hex(both[1].final, 8)}, fill two of this thread’s four WGMMA registers.`
+  ];
+  const headers = [
+    [19, "Scale", "E4M3 → Q"], [63, "FP4 input", "SNC selector"], [156, "Table slot", "0 through 7"],
+    [225, "PRMT", "selected bytes"], [286, "FP8 output", "into WGMMA"]
+  ];
+  const labels = compact ? "" : headers.map(([y, name, detail]) =>
+    `<text x="4" y="${y}" class="row-name">${name}<tspan x="4" dy="19" class="row-detail">${detail}</tspan></text>`).join("");
+  let drawing = labels;
+  for (const [sideIndex, half] of both.entries()) {
+    if (compact && sideIndex !== focus) continue;
+    const offset = compact ? 1 : 142 + sideIndex * 492;
+    const halvesLabel = sideIndex ? "K-high" : "K-low";
+    const lanes = half.selectors.map((slot, index) => {
+      const center = 55 + index * 110;
+      const source = 27.5 + 55 * slot;
+      const sign = byte(half.signMask, index) ? "−" : "";
+      const value = decimal(half.values[index]);
+      const selectedByte = byte(half.positive, index);
+      const inPath = `M${center} 106 C${center} 124 ${source} 121 ${source} 139`;
+      const outPath = `M${source} 172 C${source} 195 ${center} 184 ${center} 209`;
+      const nextSign = center - 110 - 28;
+      const spill = index > 0 && (selectedByte & 1)
+        ? `<path d="M${center + 16} 239 C${center + 16} 256 ${nextSign} 243 ${nextSign} 256" class="spill wire${index === lane + 1 ? " tracked" : ""}" pathLength="1"/>
+           <circle cx="${center + 16}" cy="239" r="3" class="low-bit"/>` : "";
+      return `
+        <g class="fp4">
+          <rect x="${center - 52}" y="39" width="104" height="40" rx="4"/>
+          <text x="${center}" y="65" class="weight"><tspan class="purple">${sign}</tspan>${magnitudes[bySlot[slot]]}</text>
+          <path class="stem" d="M${center} 79v4"/>
+          <circle cx="${center}" cy="94" r="12.5"/><text class="sel" x="${center}" y="99">${slot}</text>
+        </g>
+        <path d="${inPath}" class="route to-slot" pathLength="1"/>
+        <path d="${outPath}" class="route to-byte" pathLength="1"/>
+        <g class="picked">
+          <rect x="${center - 32}" y="209" width="64" height="30" rx="4"/>
+          <text x="${center}" y="230">${hex(selectedByte)}</text>
+        </g>
+        <path d="M${center} 239v25" class="drop wire" pathLength="1"/>
+        ${spill}
+        <g class="fp8${index === lane ? " tracked" : ""}">
+          <rect x="${center - 52}" y="266" width="104" height="56" rx="4"/>
+          <text class="weight" x="${center}" y="290" style="font-size:${Math.min(21, 150 / value.length)}px">${value}</text>
+          <text class="byte-code" x="${center}" y="311">0x${hex(byte(half.final, index))}</text>
+          <g class="restored"><circle cx="${center - 28}" cy="266" r="9.5"/><text x="${center - 28}" y="271">${sign || "+"}</text></g>
+        </g>`;
+    });
+    drawing += `<g transform="translate(${offset},0)" class="half${sideIndex === focus ? " focus" : ""}">
+      <text class="half-name" x="3" y="22">${compact ? "FP4 → FP8" : halvesLabel}</text>
+      <text class="scale-label" x="437" y="22">σ = ${decode(half.raw)} <tspan class="to-q">→ Q = 0x${hex(half.Q)}</tspan></text>
+      <g class="slots">
+        ${half.table.map((entry, slot) => `<g class="${half.selectors.includes(slot) ? "used" : "unused"}">
+          <rect x="${slot * 55 + 3}" y="139" width="49" height="33" rx="3"/>
+          <text class="slot-number" x="${slot * 55 + 27.5}" y="161">${slot}</text>
+          ${focus === sideIndex ? `<text class="entry" x="${slot * 55 + 27.5}" y="161">${hex(entry)}</text>` : ""}</g>`).join("")}
+      </g>
+      ${lanes.join("")}
+    </g>`;
+  }
+  story.innerHTML = drawing;
+  registerPlayer.refresh();
+}
+
+
+const halves = ["K-low", "K-high"];
+let groups = example();
+let active = 0;
+let lane = 1;
+let showBuild = true;
+const merge = /** @type {HTMLInputElement} */ (element("merge"));
+const flip = /** @type {HTMLButtonElement} */ (element("flip"));
+const bits = [7, 6, 5, 4, 3, 2, 1, 0];
+
+/** @param {number} value @param {number} count @returns {string} */
+function binary(value, count) {
+  return value.toString(2).padStart(count, "0");
+}
+
+/** @param {number} code @returns {string} */
+function signedValue(code) {
+  const value = decode(code);
+  return (value > 0 ? "+" : "") + decimal(value);
+}
+
+/** @param {string} container @param {number} index @returns {void} */
+function press(container, index) {
+  document.querySelectorAll(container).forEach((group) => {
+    group.querySelectorAll("button").forEach((button, number) =>
+      button.setAttribute("aria-pressed", String(index === number)));
+  });
+}
+
+for (const controls of document.querySelectorAll(".scale-controls")) {
+  controls.innerHTML = `<div class="half-controls"></div>
+    <label><span>Scale σ</span><input type="range" min="28" max="126" aria-label="Raw E4M3 scale byte"><output></output></label>`;
+  const slider = controls.getElementsByTagName("input")[0];
+  slider.addEventListener("input", () => {
+    groups[active].raw = slider.valueAsNumber;
+    render();
+  });
+}
+for (const controls of document.querySelectorAll(".half-controls")) {
+  controls.innerHTML = halves.map(label => `<button>${label}</button>`).join("");
+  controls.querySelectorAll("button").forEach((button, index) => button.addEventListener("click", () => {
+    active = index;
+    render();
+  }));
+}
+for (const controls of document.querySelectorAll(".lane-controls")) {
+  controls.innerHTML = `<span>Output byte</span>` + [0, 1, 2, 3].map(index => `<button>${index}</button>`).join("");
+  controls.querySelectorAll("button").forEach((button, index) => button.addEventListener("click", () => {
+    lane = index;
+    render();
+  }));
+}
+for (const button of document.querySelectorAll("[data-reset], [data-original]")) {
+  button.addEventListener("click", () => {
+    groups = example();
+    showBuild = true;
+    lane = 1;
+    active = 0;
+    merge.checked = true;
+    render();
+  });
+}
+element("apply-opening").addEventListener("click", () => {
+  groups[active].raw = opening.raw;
+  groups[active].codes[lane] = opening.code;
+  showBuild = true;
+  render();
+});
+for (const button of document.querySelectorAll("#compare-choices button")) {
+  button.addEventListener("click", () => {
+    showBuild = button.getAttribute("data-view") === "build";
+    render();
+  });
+}
+element("twice").addEventListener("click", () => {
+  groups[active].raw = 0x7D;
+  groups[active].codes[lane] = 3;
+  render();
+});
+flip.addEventListener("click", () => {
+  groups[active].codes[lane] ^= 8;
+  render();
+});
+merge.addEventListener("change", () => render());
+narrow.addEventListener("change", () => drawStory(traceWord(groups), active, lane));
+
+/** @param {number} code @returns {void} */
+function showSNC(code) {
+  const snc = recode(code);
+  const binaryPair = [code, snc].map(value =>
+    `<span class="nibble"><b>${value >>> 3}</b>${binary(value & 7, 3)}<small>0x${hex(value, 1)}</small></span>`);
+  element("zero-bits").innerHTML = binaryPair.join("<span>→</span>");
+  element("zero-note").textContent = (code & 7) === 0
+    ? "Both signs of zero become 0x1. Slot 1 always returns positive zero."
+    : "The sign stays in bit 3. Slot 0 now holds the entry for magnitude 0.5.";
+  press("#zero-options", [0, 8, 1, 9].indexOf(code));
+}
+for (const button of document.querySelectorAll("#zero-options button")) {
+  button.addEventListener("click", () => showSNC(Number(button.getAttribute("data-nibble"))));
+}
+showSNC(8);
+
+// Leave each focusable control in place when the shared word changes.
+element("mag-table").innerHTML = `<table class="magnitudes">
+  <thead><tr><th scope="col">|v|</th><th scope="col">E2M1</th><th scope="col"></th>
+  <th scope="col"></th><th scope="col"></th><th scope="col">RNE</th></tr></thead>
+  <tbody>${bySlot.map((id, slot) => `<tr><th scope="row"><button data-slot="${slot}" aria-label="Use magnitude ${magnitudes[id]}">${magnitudes[id]}</button></th>
+    <td>${binary(id, 3)}</td><td>${slot}</td><td></td><td></td><td></td></tr>`).join("")}</tbody></table>`;
+
+element("banks").innerHTML = [0, 1].map(bank =>
+  `<div class="bank"><div class="bank-header"><b>lut_${bank ? "47" : "03"}</b> <code></code></div>
+    ${[0, 1, 2, 3].map(index => `<button data-slot="${bank * 4 + index}">
+      <span>slot ${bank * 4 + index}</span><span>${hex(byte(multipliers[bank], index))}</span>
+      <span>${hex(byte(addends[bank], index))}</span><b></b></button>`).join("")}</div>`
+).join("");
+for (const button of document.querySelectorAll("[data-slot]")) {
+  const target = button.closest("tr") ?? button;
+  target.addEventListener("click", () => {
+    const magnitude = bySlot[Number(button.getAttribute("data-slot"))];
+    groups[active].codes[lane] = magnitude ? (groups[active].codes[lane] & 8) | magnitude : 0;
+    render();
+  });
+}
+
+/** @returns {void} */
+function render() {
+  registerPlayer.pause();
+  const trace = traceWord(groups);
+  const half = trace.halves[active];
+  const {raw, Q, selectors, positive, final} = half;
+  const scale = decode(raw);
+  const tag = halves[active];
+  const slot = selectors[lane];
+  drawStory(trace, active, lane);
+  press(".half-controls", active);
+  press(".lane-controls", lane);
+  for (const controls of document.querySelectorAll(".scale-controls")) {
+    const slider = controls.getElementsByTagName("input")[0];
+    slider.value = String(raw);
+    slider.setAttribute("aria-valuetext", `${tag}, 0x${hex(raw)}, scale ${scale}`);
+    controls.getElementsByTagName("output")[0].innerHTML = `<b>${scale}</b> <code>0x${hex(raw)}</code>`;
+  }
+
+  const inputs = groups[active].codes.map(code => (code & 8 ? -1 : 1) * magnitudes[code & 7]);
+  element("group-values").innerHTML = inputs.map(value => `<b>${decimal(value)}</b>`).join("") +
+    [0, 0.5, 1, -1.5, -2, 3, 4, 6, -3, 1, 0, -4].map(value => `<span>${decimal(value)}</span>`).join("");
+  element("group-scale").textContent = `${tag} · σ = ${scale}`;
+  element("raw-bar").style.width = (scale / 448 * 100) + "%";
+  element("fit-bar").style.width = (scale / 2688 * 100) + "%";
+  element("raw-bar").classList.toggle("above", 6 * scale > 448);
+  element("raw-max").textContent = (6 * scale).toLocaleString("en-US", {maximumFractionDigits: 10});
+  element("fit-max").textContent = String(scale);
+  element("overflow").textContent = 6 * scale > 448
+    ? "The product exceeds 448, the E4M3 limit." : "The product fits within the E4M3 limit of 448.";
+  const earlyScale = decode(reference(raw, 1));
+  const early = decode(nearest(512 * earlyScale * 3, 2));
+  const once = decode(reference(raw, 1.5));
+  element("round-twice").textContent =
+    `At σ = ${scale} and v = 1.5, rounding early gives ${early} (scale rounded to ${earlyScale}). Rounding once gives ${once}.`;
+
+  const progression = magnitudeSteps(half);
+  const headers = element("mag-table").getElementsByTagName("th");
+  [headers[2].textContent, headers[3].textContent, headers[4].textContent] =
+    showBuild ? ["Base", "+SNC", "+Carry"] : ["SNC", "fpma", "exact"];
+  press("#compare-choices", showBuild ? 0 : 1);
+  element("table-explainer").textContent = showBuild
+    ? `Base starts at q = ${half.q} and adds the raw magnitude code shifted left by two. The next columns apply SNC and the rounding bit in turn.`
+    : `The SNC column gives the selector. The fpma mode starts at s = ${half.s}. The exact mode uses q = ${half.q} and d = ${half.d}.`;
+  element("row-help").textContent = `Select a row to change ${tag} byte ${lane} in the register trace.`;
+  document.querySelectorAll("#mag-table tbody tr").forEach((row, index) => {
+    const {base, snc, exact, target} = progression[bySlot[index]];
+    const columns = showBuild ? [base, snc, exact, target] : [half.fpma[index], exact, target];
+    row.children[2].textContent = String(index);
+    row.children[2].classList.remove("miss");
+    row.classList.toggle("chosen", index === slot);
+    row.getElementsByTagName("button")[0].setAttribute("aria-pressed", String(index === slot));
+    columns.forEach((code, col) => {
+      const cell = row.children[col + (showBuild ? 2 : 3)];
+      cell.innerHTML = `<span>${decode(code)}</span><small>0x${hex(code)}</small>`;
+      cell.classList.toggle("miss", code !== target);
+    });
+  });
+  const magnitude = magnitudes[bySlot[slot]];
+  const {base, snc, exact, target: expected} = progression[bySlot[slot]];
+  const comparison = showBuild ? `Base ${decode(base)} → SNC ${decode(snc)} → carry ${decode(exact)}` :
+    `FPMA ${decode(half.fpma[slot])} · exact ${decode(exact)}`;
+  element("row-result").innerHTML = `<b>|v| = ${magnitude}</b> · ${comparison} · RNE ${decode(expected)}. ` +
+    (exact === expected ? "The exact byte matches." : "This small scale falls outside the exact range.") +
+    ` <a href="#lut">Trace slot ${slot} ↓</a>`;
+
+  const packedRows = [["Gathered SNC", trace.interleaved], ["Prepared word", trace.packed], ["Selector mask", 0x77777777], ["Selectors", trace.masked]];
+  element("packing").innerHTML = packedRows.map(([name, word], index) => `<div>
+    <span>${name}</span><code>${index === 2 ? "&amp; " : ""}0x${hex(Number(word), 8)}</code>
+    <div class="binary-word">${[3, 2, 1, 0].map(index => `<span>${[4, 0].map(offset => {
+      const nibble = (byte(Number(word), index) >>> offset) & 15;
+      return `<b>${nibble >>> 3}</b>${binary(nibble & 7, 3)}`;
+    }).join("")}</span>`).join("")}</div></div>`).join("");
+
+  element("lut").querySelectorAll(".bank").forEach((bank, index) => {
+    bank.getElementsByTagName("code")[0].textContent = "0x" + hex(half.registers[index], 8);
+    bank.querySelectorAll("button").forEach((button, column) => {
+      const source = index * 4 + column;
+      button.setAttribute("aria-pressed", String(source === slot));
+      button.getElementsByTagName("b")[0].textContent = hex(half.table[source]);
+      button.setAttribute("aria-label", `Slot ${source}, multiply by ${byte(multipliers[index], column)}, add ${byte(addends[index], column)}, byte 0x${hex(half.table[source])}`);
+    });
+  });
+  const wires = selectors.map((source, index) => {
+    const start = 6.25 + 12.5 * source;
+    const end = 12.5 + 25 * index;
+    return `<path d="M${start} 0 C${start} 13 ${end} 7 ${end} 20" class="${index === lane ? "current" : ""}" vector-effect="non-scaling-stroke"/>`;
+  });
+  element("routing").innerHTML = `<svg viewBox="0 0 100 20" preserveAspectRatio="none" aria-hidden="true">${wires.join("")}</svg>
+    <div class="destinations">${selectors.map((source, index) =>
+      `<div class="${index === lane ? "current" : ""}"><small>b${index} ← ${source}</small><b>${hex(byte(positive, index))}</b><span>↓ ${hex(byte(final, index))}</span><strong>${decimal(half.values[index])}</strong></div>`
+    ).join("")}</div>`;
+  const factor = byte(multipliers[slot >>> 2], slot % 4);
+  const offset = byte(addends[slot >>> 2], slot % 4);
+  element("slot-result").innerHTML = `<b>Slot ${slot}</b> · Q = 0x${hex(Q)} · ${Q} × ${factor} + ${offset} = ${half.table[slot]} (0x${hex(half.table[slot])}). PRMT places this in byte ${lane} of <code>0x${hex(positive, 8)}</code>. The shift and sign merge give <b>0x${hex(byte(final, lane))} (${signedValue(byte(final, lane))})</b>.`;
+
+  renderSign(trace, active, lane);
+  flip.disabled = slot === 1;
+  flip.textContent = slot === 1 ? "Zero has no stored sign" : "Flip input sign";
+  const rows = document.querySelectorAll("#words tbody tr");
+  trace.halves.forEach((part, index) => {
+    const fields = [`0x${hex(part.raw)}`, `0x${hex(part.Q)}`, `[${part.selectors.join(",")}]`,
+      ...[part.positive, part.shifted, part.signMask, part.final].map(word => "0x" + hex(word, 8)),
+      part.values.map(decimal).join(", ")];
+    fields.forEach((value, row) => { rows[row].children[index + 1].textContent = value; });
+  });
+  element("words-note").innerHTML = `Prepared word <code>0x${hex(trace.packed, 8)}</code> &amp; <code>0x77777777</code> = <code>0x${hex(trace.masked, 8)}</code>. The decoded values precede the global multiplier.`;
+  element("frag-low").textContent = "0x" + hex(trace.halves[0].final, 8);
+  element("frag-high").textContent = "0x" + hex(trace.halves[1].final, 8);
+}
+
+/** Keep the actual 32-bit shift and the two bytes at the boundary in view together.
+ * @param {import("./bridge.mjs").Trace} trace @param {number} halfIndex @param {number} destination @returns {void} */
+function renderSign(trace, halfIndex, destination) {
+  const {positive, shifted, signMask, final} = trace.halves[halfIndex];
+  const hasSource = destination < 3;
+  const source = destination + 1;
+  const sourceByte = hasSource ? byte(positive, source) : 0;
+  const bitIndex = halfIndex ? 7 : 3;
+  const sign = byte(signMask, destination) >>> 7;
+  const kept = merge.checked;
+  const shown = kept ? final : shifted;
+  const result = byte(shown, destination);
+  const pathLabel = hasSource ? `Byte ${source} · bit 0` : "Zero fill";
+  const bitLines = [positive, shifted, shown].map((word, row) => {
+    const neighbors = [source, destination].map((column, side) => {
+      const current = column === 4 ? 0 : byte(word, column);
+      const cells = bits.map(bit => {
+        const moving = (side === 0 && row === 0 && bit === 0) || (side === 1 && row > 0 && bit === 7);
+        const shade = row === 2 && kept && bit === 7 ? "from-sign" : moving ? "from-word" : "";
+        const fill = !hasSource && side === 0 && (row > 0 || bit !== 0);
+        return `<span class="${shade}">${fill ? "·" : (current >>> bit) & 1}</span>`;
+      }).join("");
+      const label = side === 0 && !hasSource ? "Zero fill" : `Byte ${column} · 0x${hex(current)}`;
+      const detail = row > 0 && side === 1 ? ` <strong>(${signedValue(current)})</strong>` : "";
+      return `<div><span>${label}</span><div class="octet">${cells}</div>${detail}</div>`;
+    });
+    const name = ["PRMT", "Word >>> 1", kept ? "Merge signs" : "Shift only"][row];
+    return `<div class="boundary"><div class="bit-name">${name}<code>0x${hex(word, 8)}</code></div>
+       <div class="byte-pair">${neighbors.join("")}</div></div>`;
+  });
+  const signSource = bits.map(bit => `<span class="${bit === bitIndex ? "from-sign" : ""}">${(byte(trace.packed, destination) >>> bit) & 1}</span>`).join("");
+  element("bit-trace").innerHTML = `${bitLines[0]}
+    <div class="arc-row"><span></span>
+      <svg viewBox="0 0 360 46" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M157.5 0 C157.5 27 202.5 14 202.5 43" fill="none" stroke="currentColor" stroke-width="1.8" vector-effect="non-scaling-stroke"/>
+        <path d="M199 38l3.5 8 3.5-8z" fill="currentColor"/>
+      </svg>
+    </div>
+    ${bitLines[1]}
+    <div class="boundary original"><div class="bit-name">Sign source<code>${halfIndex ? "packed" : "packed << 4"}</code></div>
+      <div class="byte-pair"><div><span>Packed byte ${destination}</span><div class="octet">${signSource}</div></div>
+      <div class="sign-rule">bit ${bitIndex} → bit 7 <b>${sign ? "−" : "+"}</b></div></div>
+    </div>
+    ${bitLines[2]}`;
+  element("signs").classList.toggle("shift-only", !kept);
+  element("merge-state").textContent = kept ? "on" : "off";
+  element("bit-result").innerHTML = `<b>Byte ${destination} · 0x${hex(result)} (${signedValue(result)})</b> &nbsp; ${pathLabel} supplies ${sourceByte & 1} after the shift. ` +
+    (kept ? `The merge writes the input sign ${sign}.` :
+      `The input sign is ${sign}. Merging would give 0x${hex(byte(final, destination))} (${signedValue(byte(final, destination))}).`);
+}
+
+/** @param {number} choice @returns {void} */
+function subtractTrial(choice) {
+  const scale = prepareScale(0x7E);
+  const values = [scale.fpma, scale.fpma.map(code => Math.max(0, code - 1)), scale.table.map(code => code >>> 1)][choice];
+  element("fraction-grid").innerHTML = values.map((code, index) => {
+    const magnitude = magnitudes[bySlot[index]];
+    const target = reference(scale.raw, magnitude);
+    return `<div class="${target === code ? "" : "miss"}"><span>×${magnitude}</span><b>${decode(code)}</b><small>${target === code ? "match" : "want " + decode(target)}</small></div>`;
+  }).join("");
+  element("trial-note").textContent = [
+    "Four entries are one code high. The values for 1.5, 3 and 6 are correct.",
+    "Four fixed, three broken. The results 104, 208 and 416 are each one code low.",
+    "All eight agree. The odd addends give the last code step back to 1.5, 3 and 6."
+  ][choice];
+  press("#trial", choice);
+}
+for (const button of document.querySelectorAll("[data-trial]")) {
+  button.addEventListener("click", () => subtractTrial(Number(button.getAttribute("data-trial"))));
+}
+subtractTrial(1);
+
+/** @param {number} value @param {boolean} [shift] @returns {string} */
+function bitRow(value, shift = false) {
+  return `<span class="binary-sum">${bits.map(bit =>
+    `<span class="${shift && bit === 7 ? "insert" : bit === 0 ? (shift ? "retained" : "last") : ""}">${(value >>> bit) & 1}</span>`
+  ).join("")}</span>`;
+}
+const pair = [0x3D, 0x3E].map(raw => prepareScale(raw));
+element("bit-pair").innerHTML = pair.map(({raw, q, d, Q}) => `<div>
+  <b>r = 0x${hex(raw)}</b><div>q = ${q} &nbsp; <em>d = ${d}</em></div>
+  <div class="q-label">Q = ${Q}</div>${bitRow(Q)}</div>`).join("");
+
+/** @param {string} guess @returns {void} */
+function reveal(guess) {
+  element("try-again").hidden = guess === "";
+  press("#predictions", ["16", "25", "both", "neither"].indexOf(guess));
+  if (!guess) {
+    element("prediction").textContent = "Choose an answer to reveal both additions, their carries and the shifted bytes.";
+    element("carry-steps").innerHTML = "";
+    return;
+  }
+  element("prediction").textContent = (guess === "25" ? "Yes. " : "Only +25 changes the result. ") +
+    "With +16 the low bit drops out. With +25, 1 + 1 gives 10₂ in the right column. The carry propagates through bit 1, so 45 becomes 46.";
+  element("carry-steps").innerHTML = [16, 25].map(offset =>
+    `<div class="pair-title">+${offset} &nbsp; · &nbsp; ${offset === 16 ? "Even" : "Odd"} addend</div><div class="addition">` +
+    pair.map(({Q, d}) => {
+      const sum = Q + offset;
+      const carry = (offset & 1) && d;
+      return `<div class="${carry ? "carried" : ""}">
+        <div>Q = ${Q}</div>${bitRow(Q)}
+        <div class="carry-arrow">${carry ? '<svg viewBox="0 0 36 17"><path d="M27 15C27 0 9 0 9 12M5 9l4 5 4-5"/></svg><small>bit 0 → 1</small>' : ""}</div>
+        <div class="plus">${bitRow(offset)}</div>
+        <div class="sum">${bitRow(sum)}</div><small>sum = ${sum}</small>
+        <div class="shifted">↓ &gt;&gt; 1</div>${bitRow(sum >>> 1)}
+        <b>${sum >>> 1} <small>0x${hex(sum >>> 1)}</small></b></div>`;
+    }).join("") + "</div>"
+  ).join("");
+}
+for (const button of document.querySelectorAll("[data-guess]")) {
+  button.addEventListener("click", () => reveal(String(button.getAttribute("data-guess"))));
+}
+element("try-again").addEventListener("click", () => reveal(""));
+reveal("");
+
+/** @param {string} mode @returns {void} */
+function showErrors(mode) {
+  const errors = Array.from({length: 8}, (unused, fraction) => {
+    const scale = prepareScale(0x38 + fraction);
+    return `<tr><th>${binary(fraction, 3)}</th>` + bySlot.map((code, index) => {
+      const result = mode === "fpma" ? scale.fpma[index] : scale.table[index] >>> 1;
+      const gap = result - reference(scale.raw, magnitudes[code]);
+      return `<td class="${gap ? "miss" : ""}">${gap ? "+" + gap : "0"}</td>`;
+    }).join("") + "</tr>";
+  });
+  element("errors").innerHTML = `<table class="small-table"><thead><tr><th>m</th>${bySlot.map(code =>
+    `<th>${magnitudes[code]}</th>`).join("")}</tr></thead><tbody>${errors.join("")}</tbody></table>`;
+  press("#errors-choice", mode === "fpma" ? 0 : 1);
+}
+for (const button of document.querySelectorAll("[data-mode]")) {
+  button.addEventListener("click", () => showErrors(String(button.getAttribute("data-mode"))));
+}
+showErrors("fpma");
+
+const checks = Array.from({length: 0x7E - 0x1C + 1}, (unused, index) => {
+  const raw = index + 0x1C;
+  const scale = prepareScale(raw);
+  return magnitudes.map((magnitude, id) => {
+    const output = scale.table[bySlot[id]] >>> 1;
+    const target = reference(raw, magnitude);
+    return {raw, id, magnitude, output, target, match: output === target};
+  });
+});
+const pageSelect = /** @type {HTMLSelectElement} */ (element("window"));
+const pageSize = 8;
+const moves = new Map([["ArrowRight", 1], ["ArrowLeft", -1], ["ArrowDown", 8], ["ArrowUp", -8]]);
+let firstRaw = 0x1C;
+
+/** @param {number} page @returns {void} */
+function showPage(page) {
+  pageSelect.selectedIndex = page;
+  element("previous-page").toggleAttribute("disabled", page === 0);
+  element("next-page").toggleAttribute("disabled", page + 1 === pageSelect.options.length);
+  const start = firstRaw - 0x1C + page * pageSize;
+  const rows = checks.slice(start, start + pageSize);
+  const cells = rows.map(row => `<tr><th scope="row">0x${hex(row[0].raw)}</th>` + row.map(cell =>
+    `<td><a class="${cell.match ? "" : "miss"}" href="#lookup" tabindex="-1"
+      aria-label="Scale 0x${hex(cell.raw)}, magnitude ${cell.magnitude}, byte 0x${hex(cell.output)}, reference 0x${hex(cell.target)}">${hex(cell.output)}</a></td>`
+  ).join("") + "</tr>");
+  element("scale-grid").innerHTML = `<table><thead><tr><th>r</th>${magnitudes.map(value =>
+    `<th scope="col">${value}</th>`).join("")}</tr></thead><tbody>${cells.join("")}</tbody></table>`;
+  const links = Array.from(element("scale-grid").querySelectorAll("a"));
+  let cursor = page === 0 && firstRaw === 28 ? 1 : 0;
+  links[cursor].tabIndex = 0;
+  links.forEach((link, index) => {
+    const cell = rows[Math.floor(index / 8)][index % 8];
+    /** @returns {void} */
+    const preview = () => {
+      element("preview").textContent = `r = 0x${hex(cell.raw)} · ${decode(cell.raw)} × ${cell.magnitude} / 6  ·  exact 0x${hex(cell.output)} (${decode(cell.output)})  ·  RNE 0x${hex(cell.target)} (${decode(cell.target)})`;
+    };
+    link.addEventListener("focus", preview);
+    link.addEventListener("pointerenter", preview);
+    link.addEventListener("keydown", event => {
+      const delta = moves.get(event.key);
+      if (delta === undefined) return;
+      event.preventDefault();
+      const next = index + delta;
+      if (next < 0 || next >= links.length) return;
+      links[cursor].tabIndex = -1;
+      cursor = next;
+      links[cursor].tabIndex = 0;
+      links[cursor].focus();
+    });
+    link.addEventListener("click", () => {
+      groups[active].raw = cell.raw;
+      groups[active].codes[lane] = cell.id;
+      merge.checked = true;
+      render();
+    });
+    if (index !== cursor) return;
+    preview();
+  });
+}
+
+/** @param {number} start @returns {void} */
+function showDomain(start) {
+  firstRaw = start;
+  const items = checks.slice(start - 0x1C).flat();
+  const matches = items.filter(cell => cell.match).length;
+  element("total").textContent = `${matches} / ${items.length} match`;
+  const options = [];
+  for (let raw = start; raw <= 0x7E; raw += pageSize) {
+    options.push(`<option>0x${hex(raw)} – 0x${hex(Math.min(0x7E, raw + pageSize - 1))}</option>`);
+  }
+  pageSelect.innerHTML = options.join("");
+  press("#domain", start === 0x23 ? 0 : 1);
+  showPage(0);
+}
+for (const button of document.querySelectorAll("[data-start]")) {
+  button.addEventListener("click", () => showDomain(Number(button.getAttribute("data-start"))));
+}
+element("next-page").addEventListener("click", () => showPage(pageSelect.selectedIndex + 1));
+element("previous-page").addEventListener("click", () => showPage(pageSelect.selectedIndex - 1));
+pageSelect.addEventListener("change", () => showPage(pageSelect.selectedIndex));
+showDomain(0x1C);
+render();
+document.documentElement.classList.add("enhanced");
+</script>
+</head>
+<body id="top">
+<a href="#article" class="skip">Skip to article</a>
+<header class="masthead">
+  <a href="#top" class="brand" aria-label="TensorBridge, top of page">
+    <svg viewBox="0 0 34 26" width="34" height="26" fill="none" aria-hidden="true">
+      <path d="M1 3h7v6H1zm9 0h7v6h-7zm9 0h7v6h-7z" fill="currentColor"/>
+      <path d="M1 16h7v7H1zm9 0h7v7h-7zm9 0h7v7h-7z" stroke="currentColor" stroke-width="1.5"/>
+      <path d="M4 9v7m9 0 9-7m-9 0 9 7" stroke="currentColor" stroke-width="1.5"/>
+      <rect width="4" height="4" x="29" y="3" fill="var(--orange)"/>
+    </svg>TensorBridge
+  </a>
+  <nav aria-label="Sections" class="desktop-links">
+    <a href="#range"><small>01</small> Range</a>
+    <a href="#magnitudes"><small>02</small> Magnitudes</a>
+    <a href="#rounding"><small>03</small> Rounding</a>
+    <a href="#registers"><small>04</small> Registers</a>
+    <a href="#wgmma"><small>05</small> WGMMA</a>
+    <a href="#accuracy"><small>06</small> Accuracy</a>
+  </nav>
+  <a class="source-link" href="https://github.com/revollllt/atc26-tensorbridge/tree/main">Source <span aria-hidden="true">↗</span></a>
+  <a href="#contents" class="compact-links">Contents ↓</a>
+</header>
+
+<main id="article">
+  <header class="intro">
+    <h1>How TensorBridge Turns <span>NVFP4 into FP8</span> <span>in Registers</span></h1>
+    <p class="subtitle">Eight weights, two scales, and a one-bit rounding trick.</p>
+    <p class="lede">How can integer addition give a Hopper thread the right FP8 product? For 3 × 3, adding the codes gives 8. One carry makes it 9.</p>
+  </header>
+
+  <figure class="hero" id="trace" aria-label="How two corrections turn an integer add into an FP8 product">
+    <div class="figure-top">
+      <div><span class="number">Fig. 01</span>Eight magnitudes</div>
+      <div class="proof-choices live">
+        <label>Group scale <select id="proof-scale" aria-label="Group scale in the opening example">
+          <option value="76">6</option><option value="84">12</option><option value="89" selected>18</option><option value="95">30</option>
+        </select></label>
+        <button id="proof-reset" class="reset" aria-label="Reset to three times three">Reset</button>
+      </div>
+    </div>
+    <div class="live">
+      <svg id="story" viewBox="0 0 1080 234" role="img" aria-label="Three times three equals nine"></svg>
+      <div class="proof-key"><span>Pick an FP4 magnitude</span><span id="proof-score"></span></div>
+      <div id="proof-grid" role="group" aria-label="Choose a magnitude to inspect"></div>
+      <div class="steps" aria-label="Jump to an arithmetic step">
+        <button data-stage="0"><span>1</span>Target</button>
+        <button data-stage="1"><span>2</span>Add</button>
+        <button data-stage="2"><span>3</span>SNC</button>
+        <button data-stage="3"><span>4</span>Carry</button>
+        <button data-stage="4"><span>5</span>FP8</button>
+      </div>
+      <div class="transport-area"></div>
+    </div>
+    <div class="fallback">
+      <p>For group scale 18, the factor entering the product is 18 ÷ 6 = 3. The FP4 weight 3 gives <b>3 × 3 = 9</b>, exactly representable in E4M3.</p>
+      <div class="identity"><code>0101₂ → 5 &lt;&lt; 2 = 20</code><code>20 + 60 = 80 → 0x50 → 8</code><code>(41 + 121) &gt;&gt; 1 = 81 → 0x51 → 9</code></div>
+      <table class="small-table">
+        <thead><tr><th>|v|</th><th>0</th><th>0.5</th><th>1</th><th>1.5</th><th>2</th><th>3</th><th>4</th><th>6</th></tr></thead>
+        <tbody>
+          <tr><th>Base</th><td>1.5</td><td>2</td><td>3</td><td>4</td><td>6</td><td>8</td><td>12</td><td>16</td></tr>
+          <tr><th>SNC</th><td>0</td><td>1.5</td><td>3</td><td>4</td><td>6</td><td>8</td><td>12</td><td>16</td></tr>
+          <tr><th>Carry</th><td>0</td><td>1.5</td><td>3</td><td>4.5</td><td>6</td><td>9</td><td>12</td><td>18</td></tr>
+        </tbody>
+      </table>
+      <p>With base 60 the plain add matches 3/8 magnitudes. Recoding zero and 0.5 takes it to 5/8. The low-bit carry gives all 8/8.</p>
+    </div>
+  </figure>
+
+  <div class="brief">
+    <h2>In brief</h2>
+    <p>Sixteen FP4 weights share one FP8 scale, and there are only eight possible magnitudes. TensorBridge adds integer codes to build their FP8 products in registers. Subnormal conversion (SNC) separates zero from 0.5, and a bit in the prepared scale corrects the entries that miss by one FP8 step.</p>
+  </div>
+  <nav id="contents" aria-label="Article contents">
+    <a href="#range">01 &nbsp; Why divide by six?</a>
+    <a href="#magnitudes">02 &nbsp; Eight magnitudes, one scale</a>
+    <a href="#rounding">03 &nbsp; The rounding bit</a>
+    <a href="#registers">04 &nbsp; A lookup table in two registers</a>
+    <a href="#wgmma">05 &nbsp; Back to the matrix multiply</a>
+    <a href="#accuracy">06 &nbsp; How exact is exact? What does it cost?</a>
+  </nav>
+
+  <section id="range">
+    <h2><a href="#range">01</a>Why divide by six?</h2>
+    <p>Figure 1 starts with a group scale of <strong>18</strong> in the checkpoint. TensorBridge splits it into a factor of 3 for the FP8 operand and a factor of 6 for later. The arithmetic is exact here. The full local product is 3 × 18 = 54, and the tensor core gets <strong>3 × (18 / 6) = 3 × 3 = 9</strong>. Multiplying by six recovers 54.</p>
+    <p>In an NVFP4 checkpoint, a sign, two exponent bits and one fraction bit encode an <strong>E2M1</strong> number <i>v</i>. Its magnitude is one of 0, 0.5, 1, 1.5, 2, 3, 4 or 6. Sixteen consecutive values along K share one <strong>E4M3</strong> scale. Its byte <i>r</i> has a sign bit, four exponent bits and three fraction bits. Call its decoded value <i>σ</i>. A single FP32 multiplier <i>G</i> applies to the whole weight tensor.</p>
+    <div class="equation">weight = <i>G</i> · <i>σ</i> · <i>v</i></div>
+    <p>Why split the scale at all? Take the largest magnitude, 6, and the largest finite E4M3 scale, 448. Their product is <strong>6 × 448 = 2,688</strong>. The FP8 operand cannot hold it. Dividing by six puts 448 in the register, right at the representable limit.</p>
+    <figure class="plate" id="group-view">
+      <div class="figure-top"><div><span class="number">Fig. 02</span> One scale for sixteen weights</div><button class="reset live" data-reset>Reset example</button></div>
+      <div class="scale-controls live"></div>
+      <div class="group-bracket"><span id="group-scale">σ = 448</span></div>
+      <div id="group-values" class="weights">
+        <b>−1</b><b>1.5</b><b>2</b><b>−6</b><span>0</span><span>0.5</span><span>1</span><span>−1.5</span><span>−2</span><span>3</span><span>4</span><span>6</span><span>−3</span><span>1</span><span>0</span><span>−4</span>
+      </div>
+      <div class="scale-bars">
+        <div class="bar-label">Largest product <code>6 × σ</code></div><div class="track"><span id="raw-bar"></span></div><output id="raw-max">2,688</output>
+        <div class="bar-label">After division <code>6 × σ / 6</code></div><div class="track"><span id="fit-bar"></span></div><output id="fit-max">448</output>
+      </div>
+      <figcaption><span id="overflow">The product exceeds 448, the E4M3 limit.</span> The dashed line marks 448. This thread takes the four positions in blue. <span class="live">These two groups drive the lookup and register experiments below.</span></figcaption>
+    </figure>
+    <p>Move a factor of six out of the dot product. The magnitude going into the matrix multiply is now at most <i>σ</i>, so it always fits. The epilogue can apply <strong>6G</strong> to the accumulator along with the activation scale.</p>
+    <div class="equation target"><div>FP8 operand &nbsp;=&nbsp; RNE<sub>E4M3</sub>(<i>v</i> · <i>σ</i> / 6)</div><div>weight multiplier &nbsp;=&nbsp; 6<i>G</i></div></div>
+    <p>RNE means round to the nearest representable value, choosing the even low bit at a tie. The expression above rounds <em>once</em>. For all four scales in Figure 1, <i>σ</i>/6 and the eight normalized products are exactly representable. In general the kernel encodes the original scale directly. Rounding <i>σ</i>/6 before multiplying can change the answer.</p>
+    <aside class="aside">
+      <h3>Where an extra rounding shows up</h3>
+      <p>Take <i>v</i> = 1.5 and <i>σ</i> = 416. The exact product divided by six is <b>104</b>, already representable. Round 416/6 first and you get 72. Now 1.5 × 72 = 108, exactly halfway between 104 and 112. The even byte wins, giving <b>112</b>.</p>
+      <button class="action live" id="twice">Compare at σ = 416</button>
+      <output class="live" id="round-twice"></output>
+    </aside>
+    <p>The word <code>exact</code> refers to that one FP8 rounding within a specified scale range. The checkpoint has already lost precision. Accumulating the products and rounding the output can introduce further error.</p>
+    <p class="sources">Source &nbsp; <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/quant/modelopt.py#L13-L18">Format limits</a> · <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/quant/nvfp4.py#L90-L108">Default bridge</a> · <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/quant/nvfp4.py#L138-L150">The factor of six</a></p>
+  </section>
+  <section id="magnitudes">
+    <h2><a href="#magnitudes">02</a>Eight magnitudes, one scale</h2>
+    <p>A straightforward implementation would expand each FP4 value to FP16, multiply by a scale, then convert to FP8. But sixteen weights in one group can ask for only eight different magnitudes. Can we construct all eight products directly from the integer codes?</p>
+
+    <h3>Why adding the codes for 3 × 3 gives 8</h3>
+    <p>Go back to the group scale of 18. Its normalized factor, 18/6 = 3, has the E4M3 encoding <code>01000100</code>, or 68. The FP4 weight 3 is <code>0101</code>, or 5. Shifting its magnitude left by two lines up the single FP4 fraction bit with the highest of the three FP8 fraction bits.</p>
+    <p>We need to remove one exponent bias. The FP4 code for 1 is <code>0010</code>, so its shifted contribution is 8. Subtract 8 from 68 and we get the base <i>q</i> = 60. Now multiplying by 1 simply adds that 8 back. Try 3 instead.</p>
+    <div class="identity base-add"><code>5 &lt;&lt; 2       = 20</code><code>60 + 20      = 80  (0x50)</code><code>E4M3(0x50)   = <em>8</em></code></div>
+    <p>The exponent fields add correctly. The fractions explain the missing unit. Both numbers are 1.5 × 2, and the true significand product is (1 + ½)² = 1 + ½ + ½ + <em>¼</em>. Adding the encodings drops the cross term. With the factor 2² restored, the approximation gives 8 and the product is <b>9</b>.</p>
+    <p>This base works for 1, 2 and 4. It is one FP8 step low for 1.5, 3 and 6. Two more inputs fail for a different reason.</p>
+
+    <h3>First correction · the missing leading one</h3>
+    <p>Normal values have an implicit leading 1. Zero and the E2M1 subnormal 0.5 do not. With the same base 60, code <code>000</code> would return byte 60, or 1.5, for zero. Code <code>001</code> would return byte 64, or 2, for 0.5.</p>
+    <p>The first wrong answer is exactly what 0.5 needs. During <strong>subnormal conversion</strong> (SNC), preparation moves 0.5 to magnitude code <code>000</code> and assigns <code>001</code> to both signs of zero. The latter selects a literal zero byte. For this scale, that brings the match count from <b>3/8 to 5/8</b>.</p>
+    <div class="snc">
+      <div>
+        <p class="eyebrow">Checkpoint nibble</p>
+        <div class="choices live" id="zero-options" aria-label="Choose a checkpoint nibble">
+          <button data-nibble="0">+0</button><button data-nibble="8">−0</button><button data-nibble="1">+0.5</button><button data-nibble="9">−0.5</button>
+        </div>
+        <p id="zero-note">Both signs of zero map to 0x1. For ±0.5, only the sign bit survives.</p>
+      </div>
+      <div class="live" id="zero-bits"></div>
+      <div class="fallback"><code>0000, 1000 → 0001</code><br><code>0001 → 0000</code><br><code>1001 → 1000</code></div>
+    </div>
+    <h3>Second correction · one FP8 step</h3>
+    <p>For 3 × 3, we want byte <code>0x51</code> (9) in place of <code>0x50</code> (8). A blanket increment would also change the three powers of two that already work. Instead, store one flag <i>d</i> alongside the base. For scale 18, <i>d</i> = 1, so the stored byte is <i>Q</i> = 2 × 60 + 1 = 121.</p>
+    <p>Double the weight offset 20 and make it odd by adding 1. The two low bits now add to binary <code>10</code>. After a right shift the carry survives as the step we were missing.</p>
+    <div class="identity base-add"><code>41 + 121     = 162</code><code>162 &gt;&gt; 1     = 81  (0x51)</code><code>E4M3(0x51)   = <strong>9</strong></code></div>
+    <p>The same carry restores 4 to 4.5 and 16 to 18. All <b>8/8</b> magnitudes now match for this scale. These are three teaching steps inside the <code>exact</code> construction. The kernel builds the corrected entries directly.</p>
+    <p>The library also exposes a separate approximate mode, <code>fpma</code>. At scale 18 it starts at <i>s</i> = 61, one code above <i>q</i> = 60, and already includes SNC. That explains why its row for 3 gives 9 even though the uncorrected addition above gave 8.</p>
+    <p class="live">The table below starts with the scale from Figure 2. Load the product from <a href="#trace">Figure 1</a> to compare the two corrections with the actual kernel modes.</p>
+    <figure class="plate" id="lookup" tabindex="-1">
+      <div class="figure-top"><div><span class="number">Fig. 03</span> The eight possible answers</div><button data-reset class="reset live">Reset example</button></div>
+      <div class="scale-controls live"></div>
+      <div class="table-modes live">
+        <div id="compare-choices" class="choices"><button data-view="build">Two corrections</button><button data-view="modes">Kernel modes</button></div>
+        <button id="apply-opening" class="action">Load 3 × 3</button>
+      </div>
+      <p class="hint live" id="row-help"></p>
+      <div id="mag-table" class="live"></div>
+      <p class="readout live" id="row-result" aria-live="polite"></p>
+      <div class="fallback">
+        <table>
+          <caption>σ = 448 · magnitudes in selector order</caption>
+          <thead><tr><th>|v|</th><th>E2M1</th><th>SNC</th><th>fpma</th><th>exact</th><th>RNE</th></tr></thead>
+          <tbody>
+            <tr><td>0.5</td><td>001</td><td>0</td><td>40</td><td>36</td><td>36</td></tr>
+            <tr><td>0</td><td>000</td><td>1</td><td>0</td><td>0</td><td>0</td></tr>
+            <tr><td>1</td><td>010</td><td>2</td><td>80</td><td>72</td><td>72</td></tr>
+            <tr><td>1.5</td><td>011</td><td>3</td><td>112</td><td>112</td><td>112</td></tr>
+            <tr><td>2</td><td>100</td><td>4</td><td>160</td><td>144</td><td>144</td></tr>
+            <tr><td>3</td><td>101</td><td>5</td><td>224</td><td>224</td><td>224</td></tr>
+            <tr><td>4</td><td>110</td><td>6</td><td>320</td><td>288</td><td>288</td></tr>
+            <tr><td>6</td><td>111</td><td>7</td><td>448</td><td>448</td><td>448</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <figcaption><span class="live" id="table-explainer"></span> RNE is an independent reference. <span class="live">Orange underlines mark a difference from RNE.</span> All entries are magnitudes before the sign merge.</figcaption>
+    </figure>
+    <p>The approximate mode exploits a property of normal E4M3 values. Adding eight to a positive byte increments its exponent, doubling the value while keeping the three fraction bits. A fixed offset can therefore implement a power-of-two rescaling exactly while the result stays normal and finite.</p>
+    <p>For other factors, a fixed offset only approximates multiplication. The encoding spaces numbers evenly <em>within</em> each exponent interval, but the spacing doubles at its edge. For example, going from 1 to 1.5 takes four byte steps. The same four steps take 1.5 to 2, short of 2.25.</p>
+    <p>FPMA-aware checkpoints account for that approximation when choosing their weights. For standard NVFP4 checkpoints, <code>prepare</code> defaults to <code>exact</code>. We still need to work out when the prepared flag should be 1.</p>
+    <p class="sources">Source &nbsp; <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/quant/nvfp4.py#L276-L287">SNC recoding</a> · <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/quant/modelopt.py#L27-L42">Decoded levels</a> · <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/include/tensorbridge/dequant/fpma.cuh#L28-L42">Both lookup paths</a></p>
+  </section>
+
+  <section id="rounding">
+    <h2><a href="#rounding">03</a>The rounding bit</h2>
+    <p>Now take the largest scale, <i>σ</i> = 448, and set <i>v</i> = 1. The normalized product is 448/6 ≈ 74.67. Its neighbors are <strong>72</strong> and <strong>80</strong>. The nearer one is 72 (<code>0x69</code>). FPMA gives 80 (<code>0x6A</code>), one code too high.</p>
+    <p>We could subtract one from the starting byte. Before doing that, check what would happen to 1.5, 3 and 6. Dividing them by six gives ¼, ½ and 1. Those three entries were already right.</p>
+    <details class="fraction" id="fraction">
+      <summary>Open the fraction field of <code>0x7E</code> <span class="fields"><span>0</span><span>1111</span><b>110</b></span></summary>
+      <p>The fraction <code>110₂</code> is 6. Here a blanket decrement fixes four entries and breaks three. Slot 1 is wired to zero throughout.</p>
+      <div class="choices live" id="trial">
+        <button data-trial="0">FPMA</button><button data-trial="1">Subtract one</button><button data-trial="2">Correct by slot</button>
+      </div>
+      <div id="fraction-grid" class="live"></div>
+      <p id="trial-note" class="live readout" aria-live="polite"></p>
+      <p class="fallback">A blanket decrement takes 112, 224 and 448 down to 104, 208 and 416. Restoring those three entries preserves all eight answers.</p>
+    </details>
+    <p>Across raw scales <code>0x23–0x7E</code>, the error depends only on the three fraction bits. When they encode 0, 1, 2, 6 or 7, FPMA overshoots for 0.5, 1, 2 and 4. For fraction codes 3, 4 and 5 the entire table is correct. This is a single yes-or-no question about the scale.</p>
+    <p>Where does the starting byte come from? In order of increasing nonzero magnitude, FPMA uses offsets <code>[0, 8, 12, 16, 20, 24, 28]</code>. For a magnitude of 6 the answer must be the scale itself, so the base plus 28 must equal <i>r</i>. That fixes the base at <i>r</i> − 28, or <i>r</i> − <code>0x1C</code>.</p>
+    <div class="formula-list">
+      <div><code>s = r − 0x1C</code><span>Start with the FPMA base byte.</span></div>
+      <div><code>d = [ (r &amp; 7) ∈ {0,1,2,6,7} ]</code><span>Set the correction flag to 1 if true, 0 otherwise.</span></div>
+      <div><code>q = s − d</code><span>Lower the base only for scales that need it.</span></div>
+      <div><code>Q = 2q + <em>d</em></code><span>Store the flag in the new low bit.</span></div>
+    </div>
+    <p><strong>Q is an integer encoding.</strong> For the opening scale 18, the raw byte is <code>0x59</code> (89), whose fraction bits are <code>001</code>. That gives <i>s</i> = 61, <i>d</i> = 1, <i>q</i> = 60 and <i>Q</i> = 121. We get the same base of 60 as in Figure 1, where we subtracted 8 from the byte for 3. Preparation computes it directly from the original scale.</p>
+    <p>For 448, <i>r</i> = 126, <i>s</i> = 98, <i>d</i> = 1, <i>q</i> = 97 and <i>Q</i> = 195 (<code>0xC3</code>). The kernel uses those bits as an unsigned integer.</p>
+    <p>Now compare two adjacent scale bytes, <code>0x3D</code> and <code>0x3E</code>. They share <i>q</i> = 33, so the packed integers 66 and 67 differ only in bit 0. We will add 16 for the entry at 1 and 25 for the entry at 1.5, then shift each sum right by one.</p>
+    <figure class="plate carry" id="carry">
+      <div class="figure-top"><div><span class="number">Fig. 04</span> Which addition remembers the low bit?</div><button id="try-again" class="live reset">Try again</button></div>
+      <div class="live" id="bit-pair"></div>
+      <div class="live guess">
+        <p>Which result byte will differ between the two scales?</p>
+        <div class="choices" id="predictions"><button data-guess="16">+16</button><button data-guess="25">+25</button><button data-guess="both">Both</button><button data-guess="neither">Neither</button></div>
+      </div>
+      <div id="carry-steps" class="live"></div>
+      <div class="fallback">
+        <table><thead><tr><th>raw scale</th><th>0x3D</th><th>0x3E</th></tr></thead>
+          <tbody><tr><th>q, d</th><td>33, 0</td><td>33, 1</td></tr><tr><th>Q</th><td>01000010</td><td>01000011</td></tr>
+          <tr><th>+16</th><td>01010010</td><td>01010011</td></tr><tr><th>shift</th><td>41</td><td>41</td></tr>
+          <tr><th>+25</th><td>01011011</td><td>01011100</td></tr><tr><th>shift</th><td>45</td><td>46</td></tr></tbody>
+        </table>
+      </div>
+      <figcaption id="prediction" aria-live="polite">Adding an odd constant to an odd Q carries a 1 from bit 0 into bit 1. The shift keeps that carry.</figcaption>
+    </figure>
+    <p>For an even addend, the low bit simply falls off. For an odd addend, its last 1 meets <i>d</i>. When <i>d</i> is set, their sum contributes one to the retained part. Write <i>c</i> for the original FPMA offset. For a single nonzero entry, integer arithmetic gives</p>
+    <div class="identity" aria-label="Even and odd addend identities">
+      <code>(Q + 2c)     &gt;&gt; 1 = q + c</code>
+      <code>(Q + 2c <em>+ 1</em>) &gt;&gt; 1 = q + c <em>+ d</em></code>
+    </div>
+    <p>Double the FPMA offsets for 0.5, 1, 2 and 4. This gives the even addends 0, 16, 32 and 48. For 1.5, 3 and 6, double the offsets and add one. The odd addends 25, 41 and 57 give those entries <i>d</i> back. That is the entire correction. The GPU will do the shift on a full 32-bit word, which creates a separate problem at each byte boundary.</p>
+    <details id="derivation">
+      <summary>Appendix &nbsp; Where do the five fraction codes come from?</summary>
+      <p>Write a normal scale as (1 + <i>m</i>/8) × 2<sup><i>e</i></sup>. For 0.5 the normalized factor is 1/12. Write the desired value as (8 + <i>m</i>)/96 × 2<sup><i>e</i></sup>. In the interval starting at 2<sup><i>e</i>−4</sup>, the spacing is 2<sup><i>e</i>−7</sup>. Dividing by that spacing gives 4(8 + <i>m</i>)/3 units. At <i>m</i> = 4 we reach the next interval and the spacing doubles.</p>
+      <p>Relative to the byte encoding 2<sup><i>e</i>−4</sup>, the FPMA offset is <i>m</i> + 4. The target offset is the nearest integer to (8 + 4<i>m</i>)/3 for <i>m</i> &lt; 4, or 8 + 2(<i>m</i> − 4)/3 otherwise. Compare the two rows.</p>
+      <table class="small-table">
+        <thead><tr><th>m</th><th>0</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th><th>6</th><th>7</th></tr></thead>
+        <tbody>
+          <tr><th>FPMA</th><td>4</td><td>5</td><td>6</td><td>7</td><td>8</td><td>9</td><td>10</td><td>11</td></tr>
+          <tr><th>RNE</th><td>3</td><td>4</td><td>5</td><td>7</td><td>8</td><td>9</td><td>10</td><td>10</td></tr>
+          <tr><th>d</th><td>1</td><td>1</td><td>1</td><td>0</td><td>0</td><td>0</td><td>1</td><td>1</td></tr>
+        </tbody>
+      </table>
+      <p>For 1, 2 and 4, doubling the result advances the exponent and preserves this error pattern in the normal region. For 1.5, 3 and 6 the normalized factors are powers of two. The normal-spacing argument ends at the subnormal boundary. The <a href="#accuracy">full enumeration</a> checks that edge separately.</p>
+      <div class="choices live" id="errors-choice"><button data-mode="fpma">FPMA − RNE</button><button data-mode="exact">Exact − RNE</button></div>
+      <div class="live" id="errors"></div>
+      <p class="hint">The matrix uses raw bytes 0x38–0x3F, one full exponent interval. Rows are fraction codes, columns are magnitudes in SNC order. A +1 is one byte step above the reference. After correction, every cell is zero.</p>
+      <div class="fallback"><p>For rows 0, 1, 2, 6 and 7 the FPMA errors are <code>[+1, 0, +1, 0, +1, 0, +1, 0]</code>. The other rows are all zero.</p></div>
+    </details>
+    <p class="sources">Source &nbsp; <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/quant/nvfp4.py#L265-L273">prefold_exact</a> · <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/include/tensorbridge/dequant/fpma.cuh#L32-L41">Table constants</a></p>
+  </section>
+  <section id="registers">
+    <h2><a href="#registers">04</a>A lookup table in two registers</h2>
+    <p>Now follow a full word. In the original K-low group from Figure 2, the weights are −1, 1.5, 2 and −6. For the second weight, <strong>1.5 × 448 = 672</strong>. The normalized value is <strong>672 / 6 = 112</strong>. This scale gives <i>Q</i> = <code>0xC3</code>. Two integer multiply-add expressions turn that one byte into the eight possible answers, still carrying the extra low bit.</p>
+    <div class="source-code"><code>lut_03 = Q * 0x01010001 + 0x19100000</code><code>lut_47 = Q * 0x01010101 + 0x39302920</code><a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/include/tensorbridge/dequant/fpma.cuh#L32-L36">fpma.cuh · 32–36 ↗</a></div>
+    <p>Read each word from its <em>right</em> end to find byte 0. A multiplier byte of 01 copies Q into that position. At slot 1 the multiplier and addend are both zero. In increasing byte order the registers hold</p>
+    <div class="identity"><code>lut_03   [Q, 0, Q+16, Q+25]</code><code>lut_47   [Q+32, Q+41, Q+48, Q+57]</code></div>
+    <p>Integer addition normally carries between bytes. Here the largest Q is 195. Even 195 + 57 = 252 (<code>0xFC</code>) fits in a byte, so every sum stays in its own position.</p>
+
+    <h3>Which bytes belong to this thread?</h3>
+    <p>The checkpoint pairs consecutive E2M1 codes. Preparation gathers four K-low weights and four K-high weights from different groups of sixteen. It places one from each group in every byte, then gathers just the three-bit magnitudes into separate half-words. The eight signs stay at bits 3 and 7 of the original bytes.</p>
+    <figure class="plate" id="layout">
+      <div class="figure-top"><div><span class="number">Fig. 05</span> Follow the signs through preparation</div><button class="reset live" data-reset>Reset example</button></div>
+      <div class="live" id="packing"></div>
+      <div class="fallback"><pre>Gathered SNC       0x6F54031A
+Prepared word      0x6D01743A
+Selector mask    &amp; 0x77777777
+Selectors          0x65017432</pre></div>
+      <figcaption>Hex words put the most significant digit on the left. Arrays throughout the article start with byte 0. The mask clears the top bit of each nibble so that PRMT copies a byte literally.</figcaption>
+    </figure>
+
+    <p><strong>PRMT</strong> is a byte permutation. Imagine numbering the bytes in <code>lut_03</code> from 0 to 3 and those in <code>lut_47</code> from 4 to 7. Four selector nibbles choose four of those eight bytes in one instruction. The same source can appear more than once. Both registers belong to the calling thread. There is no cross-thread shuffle or memory read for this lookup.</p>
+    <p>In the example, the low half of <code>0x65017432</code> reads <code>0x7432</code>. Start at the rightmost digit. Selector 2 picks <code>0xD3</code> for output byte 0, then 3 picks <code>0xDC</code> for byte 1. Selectors 4 and 7 reach into the second register.</p>
+    <figure id="lut" class="plate" tabindex="-1">
+      <div class="figure-top"><div><span class="number">Fig. 06</span> Build and select four bytes</div><button class="reset live" data-reset>Reset example</button></div>
+      <div class="scale-controls live"></div>
+      <div class="live">
+        <div class="lane-controls"></div>
+        <p class="hint">Pick a destination byte above. Choose a source slot below to change its selector.</p>
+        <div id="banks"></div>
+        <div id="routing"></div>
+        <output class="readout" id="slot-result" aria-live="polite"></output>
+      </div>
+      <div class="fallback"><pre>K-low   Q = 0xC3
+lut_03  [C3, 00, D3, DC]
+lut_47  [E3, EC, F3, FC]
+slots   [ 2,  3,  4,  7]
+PRMT    [D3, DC, E3, FC]</pre></div>
+      <figcaption>Read each column downward. The multipliers and addends are hexadecimal bytes. The wires end at the four positions in <code>positive</code>, the intermediate PRMT word. It still needs a shift and its signs.</figcaption>
+    </figure>
+    <p class="sources">Source &nbsp; <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/quant/nvfp4.py#L290-L304">Thread order</a> · <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/quant/nvfp4.py#L343-L361">group_magnitudes</a> · <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/include/tensorbridge/dequant/fpma.cuh#L45-L52">dequant</a> · <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-prmt">PTX PRMT</a></p>
+
+    <h3 id="spill">How a positive 112 becomes −112</h3>
+    <p>Here is the catch in doing all four shifts together. A logical right shift inserts a zero at bit 31 only. At every internal byte boundary, bit 0 of the higher byte moves into bit 7 of its neighbor. In E4M3, bit 7 is the sign.</p>
+    <p>In the original K-low word, byte 2 is <code>0xE3</code>. Its last bit is 1. Shift the entire register and byte 1 becomes <code>0xEE</code> (−112), even though that weight was positive.</p>
+    <figure class="plate" id="signs" tabindex="-1">
+      <div class="figure-top"><div><span class="number">Fig. 07a</span> One shift, four sign positions</div><button class="reset live" data-original>Load 112 example</button></div>
+      <div class="live">
+        <div class="half-controls"></div>
+        <div class="lane-controls"></div>
+        <div id="bit-trace"></div>
+        <div class="sign-actions">
+          <label><input id="merge" type="checkbox" role="switch" checked><code>merge_sign</code> <span id="merge-state">on</span></label>
+          <button id="flip" class="action">Flip input sign</button>
+        </div>
+        <output class="readout" id="bit-result" aria-live="polite"></output>
+      </div>
+      <div class="fallback"><pre>             byte 2    byte 1
+PRMT        1110001<b>1</b>  11011100
+                    ↘
+Word &gt;&gt; 1   01110001  <b>1</b>1101110
+merge_sign  01110001  <b>0</b>1101110</pre><p>Byte 1 changes from 0xEE (−112) to 0x6E (+112).</p></div>
+      <figcaption><span class="live">Turn off <code>merge_sign</code> to inspect the uncorrected shift, then turn it back on. The orange line follows the displaced bit. Purple marks the original FP4 sign.</span> Only the merged word goes to WGMMA.</figcaption>
+    </figure>
+    <p>For K-low, <code>packed &lt;&lt; 4</code> moves each original bit 3 to bit 7 of its byte. For K-high, <code>packed</code> already has the signs in place. Use those four bits and take the other 28 from the shifted word.</p>
+    <div class="source-code"><code>(sign_bits &amp; 0x80808080) |</code><code>((positive &gt;&gt;&gt; 1) &amp; 0x7F7F7F7F)</code><a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/include/tensorbridge/dequant/fpma.cuh#L19-L36">fpma.cuh · 19–36 ↗</a></div>
+    <p>Here <code>&gt;&gt;&gt;</code> denotes the unsigned word shift. Think of clearing the stray bits and restoring the original signs as two ways of looking at one Boolean selection. After the shift, a single <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#logic-and-shift-instructions-lop3">LOP3</a> selects between the two inputs under the mask for all four bytes.</p>
+    <h3>Follow both halves of one register</h3>
+    <p>The first example tested every possible magnitude against one scale. Here a thread holds eight signed weights. In the original word, four use the K-low scale of 448 and four use the K-high scale of 1. Step through the word to see which entries those eight weights select and where their signs return.</p>
+    <figure class="hero" id="word-trace" aria-label="An animated trace of one prepared word">
+      <div class="figure-top">
+        <div><span class="number">Fig. 07b</span> Prepared word <strong id="hero-packed">0x6D01743A</strong></div>
+        <button data-reset class="reset live">Reset example</button>
+      </div>
+      <div class="live">
+        <div id="small-half" class="half-controls"></div>
+        <svg id="word-story" viewBox="0 0 1080 326" role="img" aria-label="One word split into two groups of four weights"></svg>
+        <div class="steps" aria-label="Jump to a register step">
+          <button data-stage="0"><span>1</span>Split</button>
+          <button data-stage="1"><span>2</span>Build</button>
+          <button data-stage="2"><span>3</span>Select</button>
+          <button data-stage="3"><span>4</span>Restore</button>
+          <button data-stage="4"><span>5</span>Feed</button>
+        </div>
+        <div class="transport-area"></div>
+      </div>
+      <div class="fallback">
+        <p>The selectors split into two sets of four. Each scale builds a table. PRMT picks four bytes, a shift and a sign merge finish the conversion, and the two registers go to WGMMA.</p>
+        <div class="still">
+          <div><b>K-low · σ = 448</b><code>−1, 1.5, 2, −6</code><code>↓ &nbsp; [2, 3, 4, 7]</code><strong>−72, 112, 144, −448</strong><code>0xFE716EE9</code></div>
+          <div><b>K-high · σ = 1</b><code>0, 0.5, 3, 4</code><code>↓ &nbsp; [1, 0, 5, 6]</code><strong>0, 0.0859375, 0.5, 0.6875</strong><code>0x33301B00</code></div>
+        </div>
+      </div>
+    </figure>
+
+    <figure class="ledger">
+      <div class="figure-top"><div>Both halves of the prepared word</div><button class="reset live" data-reset>Reset example</button></div>
+      <table id="words">
+        <thead><tr><th>Operation</th><th>K-low</th><th>K-high</th></tr></thead>
+        <tbody>
+          <tr><th>Raw scale</th><td>0x7E</td><td>0x38</td></tr>
+          <tr><th>Q</th><td>0xC3</td><td>0x37</td></tr>
+          <tr><th>Selectors</th><td>[2,3,4,7]</td><td>[1,0,5,6]</td></tr>
+          <tr><th>PRMT</th><td>0xFCE3DCD3</td><td>0x67603700</td></tr>
+          <tr><th>Shift</th><td>0x7E71EE69</td><td>0x33B01B80</td></tr>
+          <tr><th>Sign mask</th><td>0x80000080</td><td>0x00000000</td></tr>
+          <tr><th>Final word</th><td>0xFE716EE9</td><td>0x33301B00</td></tr>
+          <tr><th>FP8 values</th><td>−72, 112, 144, −448</td><td>0, 0.0859375, 0.5, 0.6875</td></tr>
+        </tbody>
+      </table>
+      <figcaption id="words-note">Prepared word <code>0x6D01743A</code> &amp; <code>0x77777777</code> = <code>0x65017432</code>. The decoded values precede the global multiplier.</figcaption>
+    </figure>
+  </section>
+
+  <section id="wgmma">
+    <h2><a href="#wgmma">05</a>Back to the matrix multiply</h2>
+    <p>So far we have followed one thread along one row of the weight matrix. For a single Hopper warpgroup matrix multiply-accumulate instruction (WGMMA) with K = 32, the thread also supplies weights from a second row, eight channels away.</p>
+    <figure class="plate" id="fragment">
+      <div class="figure-top"><div><span class="number">Fig. 08</span> One thread’s contribution to a k32 instruction</div></div>
+      <div class="once">
+        <b>Once per layer</b><div><span>NVFP4 checkpoint</span> <i>→</i> <span>SNC &amp; repack</span> <i>+</i> <span>encode Q</span> <i>+</i> <span>save 6G</span></div>
+      </div>
+      <div class="each">
+        <b>Each k32 step</b><p>2 packed words + 4 prepared scale bytes</p>
+        <span class="down">↓</span>
+        <div class="fragment-grid">
+          <span></span><b>row n</b><b>row n + 8</b>
+          <b>K-low</b><div><span>fragment[0]</span><code id="frag-low">0xFE716EE9</code></div><div><span>fragment[1]</span><code>4 × FP8</code></div>
+          <b>K-high</b><div><span>fragment[2]</span><code id="frag-high">0x33301B00</code></div><div><span>fragment[3]</span><code>4 × FP8</code></div>
+        </div>
+        <span class="down">↓</span>
+        <div class="mma"><b>WGMMA</b><span>16 FP8 weights in registers</span><span>FP8 activations via a shared-memory descriptor</span></div>
+      </div>
+      <figcaption>The word from Figure 7b fills registers 0 and 2. The second row fills 1 and 3. The 32 in k32 counts the reduction width across the participating threads.</figcaption>
+    </figure>
+    <p>In the per-token kernel, <code>dequant</code> first fills the fragment for step zero. The main loop issues WGMMA with the current register fragment and an activation descriptor. It can then convert the next fragment before waiting for the outstanding multiply.</p>
+    <div class="source-code"><code>WGMMA::wgmma(fragment[i][k % kNumBuffers],</code><code>             a_desc, accum[i], true);</code><a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/include/tensorbridge/impls/sm90_w4a8_ptoken.cuh#L319-L336">sm90_w4a8_ptoken.cuh · 319–336 ↗</a></div>
+    <p>After the K loop, the epilogue uses the saved global factor and the activation scale, rounds to BF16 and stores the result. Keeping the FP8 weights in registers avoids writing a separate expanded FP8 weight matrix.</p>
+    <p class="sources">Source &nbsp; <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/include/tensorbridge/dequant/fpma.cuh#L45-L53">Fragment order</a> · <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/include/tensorbridge/impls/sm90_w4a8_ptoken.cuh#L249-L275">Load and convert</a> · <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/include/tensorbridge/mma/sm90.cuh#L14-L29">Four register operands</a> · <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/include/tensorbridge/impls/sm90_w4a8_ptoken.cuh#L341-L343">Epilogue</a> · <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/include/tensorbridge/epilogue/sm90.cuh#L176-L197">Token and global scales</a></p>
+  </section>
+  <section id="accuracy">
+    <h2><a href="#accuracy">06</a>How exact is exact? What does it cost?</h2>
+    <p>Every positive finite E4M3 scale is a multiple of 1/512. That gives us a way to test the bridge with integers alone. For each raw scale, take all eight nonnegative E2M1 magnitudes, including zero. Ask which finite E4M3 byte is nearest to the rational product, independently of how the register table is built.</p>
+    <p><strong>All 736 of 736 pairs match</strong> for raw scales <code>0x23–0x7E</code>. Include the seven smaller scales that preparation still accepts and the result is <strong>785 of 792</strong>. Every mismatch has magnitude 0.5 and a raw scale between <code>0x1C</code> and <code>0x22</code>. The smallest products land in the subnormal region, where the spacing stays fixed at 1/512. The first matching 0.5 entry, at <code>0x23</code>, is itself subnormal. The boundary comes from checking the bytes.</p>
+    <figure class="plate" id="matrix">
+      <div class="figure-top"><div><span class="number">Fig. 09</span> Raw scale × magnitude</div><span class="tag">CPU check</span></div>
+      <div class="live">
+        <div class="matrix-toolbar">
+          <div class="choices" id="domain"><button data-start="35">0x23–0x7E</button><button data-start="28">0x1C–0x7E</button></div>
+          <output id="total"></output>
+        </div>
+        <p class="hint">Cells show the resulting byte in hex. An underline marks a mismatch. Pick any cell to load its positive magnitude and scale into the <a href="#lookup">eight-row table</a>.</p>
+        <div class="matrix-pagination">
+          <button id="previous-page" aria-label="Previous scales">←</button>
+          <label>Raw bytes <select id="window"></select></label>
+          <button id="next-page" aria-label="Next scales">→</button>
+        </div>
+        <div id="scale-grid"></div>
+        <output id="preview" class="readout" aria-live="polite"></output>
+      </div>
+      <div class="fallback">
+        <table class="small-table">
+          <thead><tr><th>r</th><th>1C</th><th>1D</th><th>1E</th><th>1F</th><th>20</th><th>21</th><th>22</th></tr></thead>
+          <tbody><tr><th>exact</th><td>00</td><td>01</td><td>01</td><td>02</td><td>03</td><td>04</td><td>05</td></tr>
+            <tr><th>RNE</th><td>04</td><td>04</td><td>05</td><td>05</td><td>05</td><td>06</td><td>07</td></tr></tbody>
+        </table>
+      </div>
+      <figcaption>CPU emulation of the conversion. At 0x1C and 0.5 the bridge yields byte 00. The reference gives 0.09375 × 0.5 / 6 = 4/512, or byte 04. The other seven magnitudes at that scale agree.</figcaption>
+    </figure>
+    <p>There are two more boundaries in <code>prepare</code>. Below <code>0x1C</code> it clears the entire group, including its codes. Above <code>0x7E</code> it raises an error by default. Setting <code>clamp_scale=True</code> replaces an out-of-range byte by <code>0x7E</code>, changing the input.</p>
+    <details>
+      <summary>Reproduce the CPU check with integer distances</summary>
+      <p>For a nonnegative finite byte <i>b</i>, let <i>E</i> = ⌊<i>b</i>/8⌋ and <i>m</i> = <i>b</i> mod 8. Its value in ticks, <i>T</i>(<i>b</i>), is <i>m</i> if <i>E</i> = 0 and (8 + <i>m</i>) × 2<sup><i>E</i>−1</sup> otherwise. Enumerate candidates <i>b</i> from 0 through 126. Minimize</p>
+      <div class="equation">| 12<i>T</i>(<i>b</i>) − (2|<i>v</i>|) <i>T</i>(<i>r</i>) |</div>
+      <p>The factor of 12 accounts for division by six and turns the half-integer magnitudes into integers. At equal distances choose the candidate with bit 0 clear. The reference needs neither the constants nor the selector order of the bridge.</p>
+      <p>The interactive matrix runs this calculation locally in the browser. Separate CPU checks cover both input signs, canonical zero, both half-words, the whole-word shift, and the upper and lower scale rules. They compare byte encodings before accumulation.</p>
+    </details>
+    <h3>What changes in the inner loop?</h3>
+    <p>For four weights, both source paths build two register words and issue one PRMT. The exact path changes the constants, adds a logical right shift, and uses a different Boolean expression for the sign merge. It pays for computing <i>d</i> once during preparation.</p>
+    <p>This is a source-level comparison. The loop can overlap conversion with an outstanding WGMMA, so the instruction sequence alone cannot tell us the elapsed cost. That would take a timed kernel comparison on the same device and shapes.</p>
+    <p>For a final check, return to K-low byte 1 in Figure 7a. The selector picks <code>0xDC</code>, the word shift produces <code>0xEE</code>, and the weight’s own sign gives <code>0x6E</code>. That byte supplies <strong>112</strong> to WGMMA. Applying the saved factor of six recovers <strong>672</strong>, the full product of 1.5 and 448 in this example.</p>
+    <p class="sources">Source &nbsp; <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/quant/nvfp4.py#L120-L147">Boundary handling</a> · <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/include/tensorbridge/dequant/fpma.cuh#L19-L52">Online operations</a> · <a href="https://github.com/revollllt/atc26-tensorbridge/blob/main/tensorbridge/include/tensorbridge/impls/sm90_w4a8_ptoken.cuh#L305-L343">Main loop</a></p>
+  </section>
+</main>
+<footer>
+  <div><a href="#top">↑ Back to the product</a> <a href="#contents">Contents</a></div>
+  <p>Source branch &nbsp; <a href="https://github.com/revollllt/atc26-tensorbridge/tree/main">TensorBridge · <code>main</code> ↗</a></p>
+</footer>
+</body>
+</html>
