@@ -224,6 +224,7 @@ public:
             routing.num_m_blocks = math::ceil_div(routing.num_m_blocks, BLOCK_M);
             routing.routing_ready->arrive();
         } else {
+            if constexpr (kNumExperts > 32) __syncwarp();
             const uint32_t first_expert = lane_idx * kExpertsPerLane;
             uint32_t lane_ends[kExpertsPerLane];
             uint32_t lane_blocks = 0;

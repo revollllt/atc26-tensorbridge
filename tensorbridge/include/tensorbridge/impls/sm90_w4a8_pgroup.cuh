@@ -289,6 +289,7 @@ __global__ __launch_bounds__(128 * (kNumMathWarpgroups + 1), kNumCtasPerSm) void
         uint32_t full_phases = 0;
         auto wait_full = [&](uint32_t stage) {
             smem.full_barriers[stage]->wait((full_phases >> stage) & 1);
+            if constexpr (kIndexed) cutlass::arch::fence_view_async_shared();
             full_phases ^= 1u << stage;
         };
 

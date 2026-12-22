@@ -301,6 +301,7 @@ __global__ __launch_bounds__(128 * (kNumMathWarpgroups + 1), kNumCtasPerSm) void
 
             // Wait TMA arrivals
             smem.full_barriers[stage_idx]->wait(phase);
+            if constexpr (kIndexed) cutlass::arch::fence_view_async_shared();
 
             // Prepare the first k32 iteration
             load_weights(stage_idx, 0);
@@ -312,8 +313,7 @@ __global__ __launch_bounds__(128 * (kNumMathWarpgroups + 1), kNumCtasPerSm) void
                 #pragma unroll
                 for (uint32_t k = 0; k < kNumKIters; k++) {
                     // Read the next k32 iteration's weights
-                    // NOTES: past the tile's last K block they are read but never used, which saves a branch per K block
-                    const bool has_next_k = !kOneKBlockTiles || k + 1 < kNumKIters;
+                    const bool has_next_k = k + 1 < kNumKIters || (!kOneKBlockTiles && k_blocks_left > 1);
                     if (has_next_k) load_weights(k + 1 == kNumKIters ? next_stage : stage, (k + 1) % kNumKIters);
 
                     // Commit WGMMA instructions
@@ -328,7 +328,10 @@ __global__ __launch_bounds__(128 * (kNumMathWarpgroups + 1), kNumCtasPerSm) void
                     if (k == kNumKIters - 2) {
                         if (cute::elect_one_sync()) smem.empty_barriers[stage]->arrive();
                         __syncwarp();
-                        if (k_blocks_left > 1) smem.full_barriers[next_stage]->wait(phase ^ (next_stage == 0));
+                        if (k_blocks_left > 1) {
+                            smem.full_barriers[next_stage]->wait(phase ^ (next_stage == 0));
+                            if constexpr (kIndexed) cutlass::arch::fence_view_async_shared();
+                        }
                     }
 
                     // Dequantize the next k32 iteration while the WGMMA runs
